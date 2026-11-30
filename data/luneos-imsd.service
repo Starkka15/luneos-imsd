@@ -7,6 +7,11 @@ Wants=luneos-vowifi.service
 
 [Service]
 ExecStart=/usr/sbin/luneos-imsd
+# The system PulseAudio's socket. The session's XDG_RUNTIME_DIR belongs to
+# the compositor's user: libpulse warned about it at every call's media
+# start before falling back to the system server.
+Environment=PULSE_SERVER=unix:/var/run/pulse/native
+UnsetEnvironment=XDG_RUNTIME_DIR
 Restart=on-failure
 RestartSec=30
 TimeoutStopSec=10
