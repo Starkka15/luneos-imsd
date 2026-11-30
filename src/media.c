@@ -27,7 +27,42 @@ struct _ImsMedia {
     guint bus_watch;
     int dtmf_pt;
     gboolean dtmf_on;
+    /* RTP packets each way, written by the streaming threads */
+    gint rx_packets, tx_packets;
+    guint stats_timer;
 };
+
+static GstPadProbeReturn count_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    (void)pad; (void)info;
+    g_atomic_int_inc((gint *)data);
+    return GST_PAD_PROBE_OK;
+}
+
+static void count_packets(GstElement *el, const char *pad_name, gint *counter)
+{
+    GstPad *pad = gst_element_get_static_pad(el, pad_name);
+
+    if (pad) {
+        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, count_cb, counter, NULL);
+        gst_object_unref(pad);
+    }
+}
+
+static void log_stats(ImsMedia *m, const char *when)
+{
+    g_message("media %s: %d RTP packets sent, %d received", when,
+              g_atomic_int_get(&m->tx_packets), g_atomic_int_get(&m->rx_packets));
+}
+
+static gboolean stats_cb(gpointer data)
+{
+    ImsMedia *m = data;
+
+    log_stats(m, "after 5 s");
+    m->stats_timer = 0;
+    return G_SOURCE_REMOVE;
+}
 
 ImsMedia *ims_media_new(const char *vip, GError **error)
 {
@@ -136,6 +171,10 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
     g_object_set(rx, "socket", m->sock, "close-socket", FALSE, NULL);
     g_object_set(tx, "socket", m->sock, "close-socket", FALSE,
                  "host", remote->addr, "port", (int)remote->port, NULL);
+    g_atomic_int_set(&m->rx_packets, 0);
+    g_atomic_int_set(&m->tx_packets, 0);
+    count_packets(rx, "src", &m->rx_packets);
+    count_packets(tx, "sink", &m->tx_packets);
     gst_object_unref(rx);
     gst_object_unref(tx);
     m->dtmf_pt = remote->dtmf_pt;
@@ -152,6 +191,7 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
     }
     g_message("media: %s pt %d to %s:%u from %s:%u", remote->codec, remote->pt,
               remote->addr, remote->port, m->vip, m->port);
+    m->stats_timer = g_timeout_add_seconds(5, stats_cb, m);
     return TRUE;
 }
 
@@ -190,7 +230,11 @@ void ims_media_stop(ImsMedia *m)
 {
     if (!m->pipe)
         return;
+    if (m->stats_timer)
+        g_source_remove(m->stats_timer);
+    m->stats_timer = 0;
     gst_element_set_state(m->pipe, GST_STATE_NULL);
+    log_stats(m, "stopped");
     if (m->bus_watch)
         g_source_remove(m->bus_watch);
     m->bus_watch = 0;
