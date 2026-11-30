@@ -22,7 +22,7 @@
 
 #define MMTEL_ICSI "urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"
 #define MMTEL_SERVICE "urn:urn-7:3gpp-service.ims.icsi.mmtel"
-#define ALLOW "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, NOTIFY, OPTIONS, INFO"
+#define CALL_ALLOW "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, NOTIFY, OPTIONS, INFO"
 #define PANI "IEEE-802.11"
 #define DTMF_TONE_MS 120
 #define DTMF_GAP_MS 80
@@ -549,7 +549,7 @@ static void invite_response(Call *c, int code, const char *sdp)
 
     if (rr)
         g_string_append_printf(extra, "Record-Route: %s\r\n", rr);
-    g_string_append_printf(extra, "Contact: %s\r\nAllow: " ALLOW "\r\n", contact);
+    g_string_append_printf(extra, "Contact: %s\r\nAllow: " CALL_ALLOW "\r\n", contact);
     if (code > 100 && code < 200 && c->reliable_18x)
         g_string_append_printf(extra, "Require: 100rel\r\nRSeq: %u\r\n", ++c->rseq);
     if (code >= 200 && code < 300)
@@ -745,7 +745,7 @@ static void in_dialog(Call *c, osip_message_t *msg, ImsTpKind kind,
     if (!strcmp(m, "UPDATE") || !strcmp(m, "INVITE")) {
         g_autofree char *answer = NULL;
         g_autofree char *contact = ims_reg_contact(calls->reg);
-        g_autofree char *extra = g_strdup_printf("Contact: %s\r\nAllow: " ALLOW "\r\n",
+        g_autofree char *extra = g_strdup_printf("Contact: %s\r\nAllow: " CALL_ALLOW "\r\n",
                                                  contact);
 
         if (take_sdp(c, msg)) {
@@ -919,12 +919,14 @@ guint ims_calls_dial(ImsCalls *calls, const char *number, GError **error)
     c->sdp_id = (guint64)g_get_real_time();
     sdp = ims_sdp_offer(ims_reg_vip(reg), ims_media_port(c->media), c->sdp_id, 0);
     route = ims_reg_route(reg);
+    /* the ICSI holds %3A: an argument, never part of a format */
     extra = g_strdup_printf("P-Preferred-Identity: <%s>\r\n"
-                            "Accept-Contact: *;+g.3gpp.icsi-ref=\"" MMTEL_ICSI "\"\r\n"
-                            "P-Preferred-Service: " MMTEL_SERVICE "\r\n"
+                            "Accept-Contact: *;+g.3gpp.icsi-ref=\"%s\"\r\n"
+                            "P-Preferred-Service: %s\r\n"
                             "Supported: 100rel, replaces\r\n"
-                            "Allow: " ALLOW "\r\n",
-                            ims_reg_public_uri(reg));
+                            "Allow: %s\r\n",
+                            ims_reg_public_uri(reg), MMTEL_ICSI, MMTEL_SERVICE,
+                            CALL_ALLOW);
     msg = build_request(c, "INVITE", ruri, c->invite_cseq, c->invite_branch, route,
                         extra, sdp);
     if (!ims_reg_send(reg, msg, error)) {
