@@ -209,7 +209,7 @@ static void check_env(Imsd *d)
             g_message("tunnel gone (%s)", error->message);
             ims_env_free(d->env);
             d->env = NULL;
-            ims_reg_stop(d->reg, NULL, NULL);
+            ims_reg_abandon(d->reg);
         }
         g_clear_error(&error);
         return;

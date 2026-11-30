@@ -183,6 +183,8 @@ void ims_reg_free(ImsReg *reg);
 void ims_reg_start(ImsReg *reg, const ImsEnv *env);
 /* de-register (if registered) and drop the SAs; done() runs when finished */
 void ims_reg_stop(ImsReg *reg, GCallback done, gpointer user_data);
+/* the tunnel went away: drop the registration without a de-REGISTER */
+void ims_reg_abandon(ImsReg *reg);
 ImsRegState ims_reg_state(ImsReg *reg);
 const char *const *ims_reg_associated_uris(ImsReg *reg);
 const char *ims_reg_pcscf(ImsReg *reg);

@@ -205,16 +205,17 @@ static gboolean response_timeout(gpointer data)
 
     reg->timeout = 0;
     if (reg->step == STEP_DEREGISTER) {
+        GCallback cb = reg->stop_done;
+
+        /* registered no longer, answer or not: a stop without a callback
+         * (the tunnel went away) stayed "registered" here for good */
         g_message("no answer to de-REGISTER");
         reg->step = STEP_NONE;
-        if (reg->stop_done) {
-            GCallback cb = reg->stop_done;
-
-            reg->stop_done = NULL;
-            teardown(reg);
-            set_state(reg, IMS_REG_IDLE);
+        reg->stop_done = NULL;
+        teardown(reg);
+        set_state(reg, IMS_REG_IDLE);
+        if (cb)
             ((void (*)(gpointer))cb)(reg->stop_data);
-        }
         return G_SOURCE_REMOVE;
     }
     fail(reg, FALSE, "no response from the P-CSCF");
@@ -847,6 +848,23 @@ void ims_reg_stop(ImsReg *reg, GCallback done, gpointer user_data)
     set_state(reg, IMS_REG_IDLE);
     if (done)
         ((void (*)(gpointer))done)(user_data);
+}
+
+void ims_reg_abandon(ImsReg *reg)
+{
+    GCallback cb = reg->stop_done;
+
+    /* the tunnel is gone: nothing can reach the P-CSCF, so no de-REGISTER */
+    clear_timer(&reg->timer);
+    clear_timer(&reg->timeout);
+    reg->step = STEP_NONE;
+    reg->stop_done = NULL;
+    teardown(reg);
+    ims_env_free(reg->env);
+    reg->env = NULL;
+    set_state(reg, IMS_REG_IDLE);
+    if (cb)
+        ((void (*)(gpointer))cb)(reg->stop_data);
 }
 
 ImsRegState ims_reg_state(ImsReg *reg)
