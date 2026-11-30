@@ -1,2 +1,4 @@
 option('ofono_plugin', type : 'feature', value : 'auto',
   description : 'ofono-binder-plugin extension (needs ofono and libofonobinderpluginext)')
+option('aec', type : 'feature', value : 'auto',
+  description : 'echo cancellation for calls (needs webrtc-audio-processing-1)')

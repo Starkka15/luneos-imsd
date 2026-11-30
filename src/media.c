@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "imsd.h"
+#include "aec.h"
 
 #include <gst/gst.h>
 #include <string.h>
@@ -34,6 +35,8 @@ struct _ImsMedia {
     int amr_pt;
     gboolean amr_wb;
     gint bad_packets;
+    /* echo canceller between what is played and the mic; NULL when off */
+    ImsAec *aec;
 };
 
 /* AMR payload format conversion at the UDP boundary. Other payload types
@@ -91,6 +94,40 @@ static void add_probe(GstElement *el, const char *pad_name, GstPadProbeCallback 
     }
 }
 
+/* The far end's voice on its way to the speaker: the canceller's reference */
+static GstPadProbeReturn aec_far_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    ImsMedia *m = data;
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstMapInfo map;
+
+    (void)pad;
+    if (buf && gst_buffer_map(buf, &map, GST_MAP_READ)) {
+        ims_aec_far(m->aec, (const int16_t *)map.data, map.size / 2);
+        gst_buffer_unmap(buf, &map);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+/* The mic on its way to the encoder: the echo taken out in place */
+static GstPadProbeReturn aec_near_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    ImsMedia *m = data;
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstMapInfo map;
+
+    (void)pad;
+    if (!buf)
+        return GST_PAD_PROBE_OK;
+    buf = gst_buffer_make_writable(buf);
+    GST_PAD_PROBE_INFO_DATA(info) = buf;
+    if (gst_buffer_map(buf, &map, GST_MAP_READWRITE)) {
+        ims_aec_near(m->aec, (int16_t *)map.data, map.size / 2);
+        gst_buffer_unmap(buf, &map);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
 static GstPadProbeReturn count_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
 {
     (void)pad; (void)info;
@@ -110,9 +147,29 @@ static void count_packets(GstElement *el, const char *pad_name, gint *counter)
 
 static void log_stats(ImsMedia *m, const char *when)
 {
+    GstElement *jb = m->pipe ? gst_bin_get_by_name(GST_BIN(m->pipe), "jb") : NULL;
+    GstStructure *st = NULL;
+    guint64 pushed = 0, lost = 0, late = 0, jitter = 0;
+
     g_message("media %s: %d RTP packets sent, %d received, %d dropped", when,
               g_atomic_int_get(&m->tx_packets), g_atomic_int_get(&m->rx_packets),
               g_atomic_int_get(&m->bad_packets));
+    /* what the jitter buffer made of the far end's packets: lost and late
+     * ones are gaps in what is played */
+    if (jb) {
+        g_object_get(jb, "stats", &st, NULL);
+        gst_object_unref(jb);
+    }
+    if (st) {
+        gst_structure_get_uint64(st, "num-pushed", &pushed);
+        gst_structure_get_uint64(st, "num-lost", &lost);
+        gst_structure_get_uint64(st, "num-late", &late);
+        gst_structure_get_uint64(st, "avg-jitter", &jitter);
+        g_message("media %s: jitter buffer %" G_GUINT64_FORMAT " played, %" G_GUINT64_FORMAT
+                  " lost, %" G_GUINT64_FORMAT " late, jitter %" G_GUINT64_FORMAT " ms",
+                  when, pushed, lost, late, jitter / GST_MSECOND);
+        gst_structure_free(st);
+    }
 }
 
 static gboolean stats_cb(gpointer data)
@@ -217,18 +274,19 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
      * receive: udp -> jitter buffer -> only the voice payload -> speaker */
     desc = g_strdup_printf(
         "pulsesrc device=" CAPTURE_DEVICE " ! audioconvert ! audioresample ! "
-        "audio/x-raw,format=S16LE,rate=%u,channels=1 ! %s ! "
+        "capsfilter name=near caps=audio/x-raw,format=S16LE,rate=%u,channels=1 ! %s ! "
         "rtpamrpay pt=%d ! rtpdtmfmux name=mux ! "
         "udpsink name=tx sync=false async=false%s "
         "udpsrc name=rx caps=\"application/x-rtp,media=audio,clock-rate=%u,"
         "encoding-name=%s,octet-align=(string)1,payload=%d\" ! "
-        "rtpjitterbuffer latency=80 drop-on-latency=true ! rtpptdemux name=demux "
+        "rtpjitterbuffer name=jb latency=80 drop-on-latency=true ! rtpptdemux name=demux "
         "demux.src_%d ! rtpamrdepay ! %s ! audioconvert ! audioresample ! "
+        "capsfilter name=far caps=audio/x-raw,format=S16LE,rate=%u,channels=1 ! "
         "pulsesink device=" PLAYBACK_DEVICE " sync=false",
         remote->clock, wb ? "voamrwbenc" : "amrnbenc", remote->pt,
         dtmf ? dtmf : "",
         remote->clock, remote->codec, remote->pt,
-        remote->pt, wb ? "amrwbdec" : "amrnbdec");
+        remote->pt, wb ? "amrwbdec" : "amrnbdec", remote->clock);
     m->pipe = gst_parse_launch(desc, error);
     if (!m->pipe)
         return FALSE;
@@ -250,6 +308,26 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
     }
     gst_object_unref(rx);
     gst_object_unref(tx);
+    {
+        const char *mode = g_getenv("IMSD_AEC"), *delay = g_getenv("IMSD_AEC_DELAY_MS");
+        GstElement *near = gst_bin_get_by_name(GST_BIN(m->pipe), "near");
+        GstElement *far = gst_bin_get_by_name(GST_BIN(m->pipe), "far");
+
+        m->aec = ims_aec_new(ims_aec_mode_from_string(mode), (int)remote->clock,
+                             delay ? (int)g_ascii_strtoll(delay, NULL, 10) : 0);
+        if (m->aec && near && far) {
+            add_probe(far, "src", aec_far_cb, m);
+            add_probe(near, "src", aec_near_cb, m);
+        } else {
+            ims_aec_free(m->aec);
+            m->aec = NULL;
+        }
+        g_message("media: echo canceller %s", m->aec ? (mode ? mode : "full") : "off");
+        if (near)
+            gst_object_unref(near);
+        if (far)
+            gst_object_unref(far);
+    }
     m->dtmf_pt = remote->dtmf_pt;
     {
         GstBus *bus = gst_element_get_bus(m->pipe);
@@ -324,6 +402,9 @@ void ims_media_stop(ImsMedia *m)
     m->bus_watch = 0;
     gst_object_unref(m->pipe);
     m->pipe = NULL;
+    /* after the pipeline: its streaming threads used the canceller */
+    ims_aec_free(m->aec);
+    m->aec = NULL;
     m->dtmf_on = FALSE;
 }
 

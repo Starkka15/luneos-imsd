@@ -1,18 +1,23 @@
-project('luneos-imsd', 'c',
+project('luneos-imsd', 'c', 'cpp',
   version : '0.1.0',
   license : 'Apache-2.0',
   meson_version : '>= 0.60',
-  default_options : ['c_std=gnu11', 'warning_level=2', 'buildtype=debugoptimized'])
+  default_options : ['c_std=gnu11', 'cpp_std=c++17', 'warning_level=2', 'buildtype=debugoptimized'])
 
 add_project_arguments('-DIMSD_VERSION="@0@"'.format(meson.project_version()),
                       '-DG_LOG_DOMAIN="luneos-imsd"', language : 'c')
 
+cc = meson.get_compiler('c')
 glib = dependency('glib-2.0', version : '>= 2.66')
 gio = dependency('gio-2.0')
 giounix = dependency('gio-unix-2.0')
 osip = dependency('libosip2')
 gst = dependency('gstreamer-1.0')
 ls2 = dependency('luna-service2')
+# the call's echo canceller; without it calls go out with the echo
+apm = dependency('webrtc-audio-processing-1', required : get_option('aec'))
+aec_args = apm.found() ? ['-DHAVE_WEBRTC_APM'] : []
+aec = static_library('imsdaec', 'src/aec.cc', cpp_args : aec_args, dependencies : apm)
 
 core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c',
   dependencies : [glib, gio])
@@ -20,7 +25,7 @@ core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/a
 executable('luneos-imsd',
   'src/main.c', 'src/ofono.c', 'src/reg.c', 'src/transport.c', 'src/xfrm.c',
   'src/call.c', 'src/media.c', 'src/audiod.c',
-  link_with : core,
+  link_with : [core, aec],
   dependencies : [glib, gio, giounix, osip, gst, ls2],
   install : true,
   install_dir : get_option('sbindir'))
@@ -37,7 +42,7 @@ install_data('data/luneos-imsd.service',
 
 # a check of the call media on a device, without a call
 executable('media-loop', 'tools/media-loop.c', 'src/media.c',
-  link_with : core, dependencies : [glib, gio, gst],
+  link_with : [core, aec], dependencies : [glib, gio, gst],
   include_directories : include_directories('src'))
 
 # The oFono extension that shows these calls as the modem's IMS calls
@@ -67,3 +72,11 @@ test_call = executable('test-call', 'tests/test-call.c', 'src/call.c',
   link_with : core, dependencies : [glib, gio, osip],
   include_directories : include_directories('src'))
 test('call', test_call)
+
+# the canceller against a simulated echo: needs webrtc-audio-processing
+if apm.found()
+  test_aec = executable('test-aec', 'tests/test-aec.c',
+    link_with : aec, dependencies : [glib, cc.find_library('m', required : false)],
+    include_directories : include_directories('src'))
+  test('aec', test_aec, timeout : 120)
+endif
