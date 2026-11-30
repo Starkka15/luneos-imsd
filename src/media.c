@@ -170,14 +170,22 @@ static void log_stats(ImsMedia *m, const char *when)
                   when, pushed, lost, late, jitter / GST_MSECOND);
         gst_structure_free(st);
     }
+    {
+        double erle;
+        int delay;
+
+        if (ims_aec_stats(m->aec, &erle, &delay))
+            g_message("media %s: echo canceller %.1f dB, echo delay %d ms", when, erle, delay);
+    }
 }
 
 static gboolean stats_cb(gpointer data)
 {
     ImsMedia *m = data;
 
-    log_stats(m, "after 5 s");
-    m->stats_timer = 0;
+    log_stats(m, "now");
+    /* then every 30 s, for what changes during a call */
+    m->stats_timer = g_timeout_add_seconds(30, stats_cb, m);
     return G_SOURCE_REMOVE;
 }
 
@@ -271,7 +279,12 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
                                "application/x-rtp,clock-rate=%u ! mux.priority_sink_0",
                                remote->clock, remote->dtmf_pt, remote->clock);
     /* transmit: mic -> AMR -> RTP (+ DTMF events) -> udp
-     * receive: udp -> jitter buffer -> only the voice payload -> speaker */
+     * receive: udp -> jitter buffer -> only the voice payload -> speaker
+     * The speaker plays by the timestamps (sync=true): unsynced, every gap
+     * (a lost packet, the far end's silence) ran PulseAudio's buffer dry and
+     * it waited to refill, so 20% loss silenced a third of the call in
+     * dropouts up to 340 ms (A3 2015); synced, a gap is only as long as it
+     * is. A steady play-out delay is also what the echo canceller needs. */
     desc = g_strdup_printf(
         "pulsesrc device=" CAPTURE_DEVICE " ! audioconvert ! audioresample ! "
         "capsfilter name=near caps=audio/x-raw,format=S16LE,rate=%u,channels=1 ! %s ! "
@@ -282,7 +295,7 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
         "rtpjitterbuffer name=jb latency=80 drop-on-latency=true ! rtpptdemux name=demux "
         "demux.src_%d ! rtpamrdepay ! %s ! audioconvert ! audioresample ! "
         "capsfilter name=far caps=audio/x-raw,format=S16LE,rate=%u,channels=1 ! "
-        "pulsesink device=" PLAYBACK_DEVICE " sync=false",
+        "pulsesink device=" PLAYBACK_DEVICE " sync=true buffer-time=100000 latency-time=10000",
         remote->clock, wb ? "voamrwbenc" : "amrnbenc", remote->pt,
         dtmf ? dtmf : "",
         remote->clock, remote->codec, remote->pt,

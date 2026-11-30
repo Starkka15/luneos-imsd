@@ -92,6 +92,16 @@ extern "C" void ims_aec_near(ImsAec *a, int16_t *s, size_t n)
     }
 }
 
+extern "C" int ims_aec_stats(ImsAec *a, double *erle_db, int *delay_ms)
+{
+    if (!a)
+        return 0;
+    webrtc::AudioProcessingStats st = a->apm->GetStatistics();
+    *erle_db = st.echo_return_loss_enhancement ? *st.echo_return_loss_enhancement : -1;
+    *delay_ms = st.delay_ms ? *st.delay_ms : -1;
+    return 1;
+}
+
 extern "C" void ims_aec_free(ImsAec *a)
 {
     delete a;
@@ -102,6 +112,7 @@ extern "C" void ims_aec_free(ImsAec *a)
 extern "C" ImsAec *ims_aec_new(ImsAecMode, int, int) { return nullptr; }
 extern "C" void ims_aec_far(ImsAec *, const int16_t *, size_t) {}
 extern "C" void ims_aec_near(ImsAec *, int16_t *, size_t) {}
+extern "C" int ims_aec_stats(ImsAec *, double *, int *) { return 0; }
 extern "C" void ims_aec_free(ImsAec *) {}
 
 #endif

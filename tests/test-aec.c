@@ -55,6 +55,13 @@ static double erle(ImsAecMode mode, int delay_ms, int echo_ms)
         ims_aec_near(a, mic + pos, n);
         pos += n;
     }
+    {
+        double st_erle;
+        int st_delay;
+
+        g_assert_true(ims_aec_stats(a, &st_erle, &st_delay));
+        g_test_message("canceller says %.1f dB, delay %d ms", st_erle, st_delay);
+    }
     ims_aec_free(a);
     r = 10 * log10(energy(in + 4 * RATE, 2 * RATE) / MAX(energy(mic + 4 * RATE, 2 * RATE), 1));
     g_test_message("mode %d hint %d ms echo %d ms: %.1f dB", mode, delay_ms, echo_ms, r);
@@ -99,6 +106,12 @@ static void test_refused(void)
     ims_aec_far(NULL, NULL, 0);
     ims_aec_near(NULL, NULL, 0);
     ims_aec_free(NULL);
+    {
+        double e;
+        int d;
+
+        g_assert_false(ims_aec_stats(NULL, &e, &d));
+    }
     g_assert_cmpint(ims_aec_mode_from_string("off"), ==, IMS_AEC_OFF);
     g_assert_cmpint(ims_aec_mode_from_string("mobile"), ==, IMS_AEC_FULL);
     g_assert_cmpint(ims_aec_mode_from_string(NULL), ==, IMS_AEC_FULL);

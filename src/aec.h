@@ -37,6 +37,9 @@ void ims_aec_far(ImsAec *a, const int16_t *s, size_t n);
 /* The mic, any number of samples, cancelled in place. The output lags the
  * input by one 10 ms block (whole blocks are what the canceller takes). */
 void ims_aec_near(ImsAec *a, int16_t *s, size_t n);
+/* The canceller's echo return loss enhancement (dB) and the echo delay it
+ * found (ms), each -1 when it has none yet; FALSE with no canceller. */
+int ims_aec_stats(ImsAec *a, double *erle_db, int *delay_ms);
 void ims_aec_free(ImsAec *a);
 
 #ifdef __cplusplus
