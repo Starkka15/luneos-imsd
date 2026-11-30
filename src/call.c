@@ -276,13 +276,24 @@ static void report_audiod(ImsCalls *calls)
     for (GList *l = calls->calls; l; l = l->next) {
         Call *c = l->data;
 
-        if (c->state != IMS_CALL_ACTIVE && c->state != IMS_CALL_HELD)
-            continue;
+        const char *state;
+
+        /* Outgoing calls are reported from the dial on: the phone app
+         * tells audiod "in call" then, and without a host-media line audiod
+         * would take it for a modem call and switch the card's profile.
+         * A ringing incoming call is no call yet to audiod. */
+        switch (c->state) {
+        case IMS_CALL_DIALING:
+        case IMS_CALL_ALERTING: state = "dialing"; break;
+        case IMS_CALL_ACTIVE:   state = "active"; break;
+        case IMS_CALL_HELD:     state = "onHold"; break;
+        default:                continue;
+        }
         if (s->len > 1)
             g_string_append_c(s, ',');
         g_string_append_printf(s, "{\"state\":\"%s\",\"calls\":[{\"id\":\"ims-%u\","
                                   "\"transport\":\"com.palm.ims\",\"hostMedia\":true}]}",
-                               c->state == IMS_CALL_HELD ? "onHold" : "active", c->id);
+                               state, c->id);
     }
     g_string_append_c(s, ']');
     if (g_strcmp0(s->str, calls->audiod_last)) {
