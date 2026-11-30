@@ -400,6 +400,11 @@ static char *build_request(Call *c, const char *method, const char *ruri,
     }
     if (strcmp(method, "ACK") && strcmp(method, "CANCEL"))
         g_string_append(m, "P-Access-Network-Info: " PANI "\r\n");
+    {
+        g_autofree char *sec = ims_reg_sec_agree_headers(reg);
+
+        g_string_append(m, sec);
+    }
     if (extra)
         g_string_append(m, extra);
     g_string_append(m, "User-Agent: luneos-imsd/" IMSD_VERSION "\r\n");

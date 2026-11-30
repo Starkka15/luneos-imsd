@@ -944,14 +944,22 @@ const char *ims_reg_public_uri(ImsReg *reg)
     return reg->impu;
 }
 
-/* Route for a new dialog: our P-CSCF's protected port, then the
- * Service-Route (TS 24.229 5.1.2A.1.1) */
+/* Route for a new dialog: the Service-Route, which starts at our P-CSCF's
+ * protected port; without one, that port alone (TS 24.229 5.1.2A.1.1) */
 char *ims_reg_route(ImsReg *reg)
 {
-    g_autofree char *first = g_strdup_printf("<sip:%s:%u;transport=tcp;lr>",
-                                             pcscf(reg), reg->chosen.port_s);
-
     if (reg->service_route)
-        return g_strdup_printf("%s, %s", first, reg->service_route);
-    return g_steal_pointer(&first);
+        return g_strdup(reg->service_route);
+    return g_strdup_printf("<sip:%s:%u;transport=tcp;lr>", pcscf(reg),
+                           reg->chosen.port_s);
+}
+
+/* RFC 3329 2.3.1: every request after the registration repeats the
+ * server's Security-Server as Security-Verify and requires sec-agree */
+char *ims_reg_sec_agree_headers(ImsReg *reg)
+{
+    if (!reg->security_verify)
+        return g_strdup("");
+    return g_strdup_printf("Security-Verify: %s\r\nRequire: sec-agree\r\n"
+                           "Proxy-Require: sec-agree\r\n", reg->security_verify);
 }

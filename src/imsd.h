@@ -207,6 +207,7 @@ const char *ims_reg_domain(ImsReg *reg);
 char *ims_reg_contact(ImsReg *reg);
 const char *ims_reg_public_uri(ImsReg *reg);
 char *ims_reg_route(ImsReg *reg);
+char *ims_reg_sec_agree_headers(ImsReg *reg);
 
 /* SDP for voice: AMR-WB/AMR octet-aligned, telephone-event */
 typedef struct {
