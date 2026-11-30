@@ -46,7 +46,7 @@ typedef struct {
     guint32 invite_cseq;
     gboolean confirmed;
     gboolean cancelled;              /* MO: CANCEL sent */
-    guint32 prack_rseq;              /* MO: last RSeq PRACKed */
+    GHashTable *pracked;             /* MO: "to-tag rseq" already PRACKed */
 
     /* MT: the INVITE, for its responses */
     osip_message_t *invite;
@@ -314,6 +314,8 @@ static void call_free(Call *c)
 {
     ims_media_free(c->media);
     ims_sdp_media_clear(&c->remote);
+    if (c->pracked)
+        g_hash_table_destroy(c->pracked);
     if (c->invite)
         osip_message_free(c->invite);
     g_free(c->number);
@@ -566,6 +568,44 @@ static void invite_response(Call *c, int code, const char *sdp)
 
 /* ------------------------------------------------------ MO responses */
 
+/* PRACK a reliable provisional response in its own early dialog: a forked
+ * INVITE (a forwarded call, voicemail) has one per To-tag, each with its
+ * own RSeq, Contact and Record-Route (RFC 3262 4, RFC 3261 12.1.2) */
+static void send_prack(Call *c, osip_message_t *msg, guint32 rseq)
+{
+    osip_generic_param_t *tag = NULL;
+    g_autofree char *key = NULL, *to = NULL, *target = NULL, *route = NULL;
+    g_autofree char *rack = NULL, *text = NULL;
+    char *saved_to;
+    GError *e = NULL;
+
+    if (osip_to_get_tag(msg->to, &tag) != 0 || !tag || !tag->gvalue)
+        return;
+    key = g_strdup_printf("%s %u", tag->gvalue, rseq);
+    if (!c->pracked)
+        c->pracked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    if (g_hash_table_contains(c->pracked, key))
+        return;                        /* a retransmission we answered */
+    to = to_str_from((osip_from_t *)msg->to);
+    target = contact_uri(msg);
+    route = route_set(msg, TRUE);
+    if (!to || !target) {
+        g_warning("call %u: reliable %d without To or Contact", c->id, msg->status_code);
+        return;
+    }
+    rack = g_strdup_printf("RAck: %u %u INVITE\r\n", rseq, c->invite_cseq);
+    saved_to = c->to_hdr;
+    c->to_hdr = to;
+    text = build_request(c, "PRACK", target, ++c->local_cseq, NULL, route, rack, NULL);
+    c->to_hdr = saved_to;
+    if (ims_reg_send(c->calls->reg, text, &e))
+        g_hash_table_add(c->pracked, g_steal_pointer(&key));
+    else {
+        g_warning("call %u: PRACK: %s", c->id, e->message);
+        g_error_free(e);
+    }
+}
+
 static void mo_response(Call *c, osip_message_t *msg)
 {
     int code = msg->status_code;
@@ -597,17 +637,8 @@ static void mo_response(Call *c, osip_message_t *msg)
         }
         if (take_sdp(c, msg) && !c->media_on)
             start_media(c);            /* early media: the network's ringback */
-        if (rseq && has_option(msg, "require", NULL, "100rel") && c->remote_target) {
-            guint32 r = (guint32)strtoul(rseq, NULL, 10);
-
-            if (r > c->prack_rseq) {
-                g_autofree char *rack = g_strdup_printf("RAck: %u %u INVITE\r\n", r,
-                                                        c->invite_cseq);
-
-                c->prack_rseq = r;
-                send_in_dialog(c, "PRACK", rack, NULL);
-            }
-        }
+        if (rseq && has_option(msg, "require", NULL, "100rel"))
+            send_prack(c, msg, (guint32)strtoul(rseq, NULL, 10));
         if (code == 180 || code == 183)
             set_state(c, IMS_CALL_ALERTING);
         return;
