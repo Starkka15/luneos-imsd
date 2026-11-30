@@ -35,6 +35,17 @@ install_data('data/ls2/org.webosports.ims.manifest.json', install_dir : ls2dir /
 install_data('data/luneos-imsd.service',
   install_dir : get_option('prefix') / 'lib' / 'systemd' / 'system')
 
+# The oFono extension that shows these calls as the modem's IMS calls
+ofono = dependency('ofono', required : get_option('ofono_plugin'))
+binderext = dependency('libofonobinderpluginext', required : get_option('ofono_plugin'))
+if ofono.found() and binderext.found()
+  shared_module('imsd', 'ofono/imsd_plugin.c',
+    name_prefix : '',
+    dependencies : [glib, gio, ofono, binderext],
+    install : true,
+    install_dir : ofono.get_variable(pkgconfig : 'plugindir'))
+endif
+
 test_auth = executable('test-auth', 'tests/test-auth.c',
   link_with : core, dependencies : [glib, gio],
   include_directories : include_directories('src'))
