@@ -40,7 +40,7 @@ struct ImsAec {
     std::vector<int16_t> near_in;   /* < blk samples waiting */
     std::deque<int16_t> near_out;   /* processed, not yet handed back */
 
-    ImsAec(int r) : sc(r, 1), blk((size_t)r / 100), rate(r), delay_ms(0), far_next(UINT64_MAX) {}
+    explicit ImsAec(int r) : sc(r, 1), blk((size_t)r / 100), rate(r), delay_ms(0), far_next(UINT64_MAX) {}
 };
 
 extern "C" ImsAec *ims_aec_new(ImsAecMode mode, int rate, int delay_ms)

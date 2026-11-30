@@ -248,6 +248,8 @@ guint16 ims_media_port(ImsMedia *m);
 gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error);
 gboolean ims_media_dtmf(ImsMedia *m, char key, gboolean start);
 void ims_media_stop(ImsMedia *m);
+/* RTP packets received, and how many of them the jitter buffer played */
+void ims_media_rx_stats(ImsMedia *m, guint *received, guint64 *played);
 void ims_media_free(ImsMedia *m);
 
 /* Voice calls */

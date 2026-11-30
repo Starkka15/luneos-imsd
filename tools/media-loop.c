@@ -9,6 +9,8 @@
  * and runs n seconds, for a second sender (gst-launch) to play voice into
  * it; it then reports the sent voice's timing: RTP timestamp steps other
  * than one 20 ms frame, and gaps between packets on the wall clock.
+ * It also fails (3) when the jitter buffer did not play every packet that
+ * came in, as tools/rx-replay.py sends a recorded call's packets in.
  * MEDIA_LOOP_SAVE=file also writes the sent voice as an AMR(-WB) storage
  * file (RFC 4867 section 5), for a decoder to measure what went out.
  *
@@ -191,6 +193,16 @@ int main(int argc, char **argv)
         g_print("voice packets %u, ts steps other than %u: %u, gaps over 40 ms: %u, longest %" G_GINT64_FORMAT " ms\n",
                 l.voice, l.ts_step, l.bad_steps, l.late, l.max_gap / 1000);
         rc = (!l.voice || l.bad_steps || l.late) ? 2 : 0;
+        {
+            guint received;
+            guint64 played;
+
+            /* all voice received is played (a replayed call: tools/rx-replay.py) */
+            ims_media_rx_stats(k.m, &received, &played);
+            g_print("received %u, jitter buffer played %" G_GUINT64_FORMAT "\n", received, played);
+            if (received && played < received)
+                rc = 3;
+        }
         if (l.save)
             fclose(l.save);
         ims_media_free(k.m);

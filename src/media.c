@@ -13,6 +13,7 @@
 #include "aec.h"
 
 #include <gst/gst.h>
+#include <stdio.h>
 #include <string.h>
 
 #define PLAYBACK_DEVICE "voipcall"
@@ -37,6 +38,7 @@ struct _ImsMedia {
     gint bad_packets;
     /* echo canceller between what is played and the mic; NULL when off */
     ImsAec *aec;
+    FILE *rx_dump;              /* IMSD_RX_DUMP: received RTP, for analysis */
 };
 
 /* AMR payload format conversion at the UDP boundary. Other payload types
@@ -132,6 +134,28 @@ static GstPadProbeReturn aec_near_cb(GstPad *pad, GstPadProbeInfo *info, gpointe
     return GST_PAD_PROBE_OK;
 }
 
+/* IMSD_RX_DUMP=file: each received packet as arrival time (us, 8 bytes),
+ * length (2 bytes) and the RTP packet, little endian, to compare what was
+ * received with what was played. */
+static GstPadProbeReturn rx_dump_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    ImsMedia *m = data;
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstMapInfo map;
+
+    (void)pad;
+    if (m->rx_dump && buf && gst_buffer_map(buf, &map, GST_MAP_READ)) {
+        guint64 t = GUINT64_TO_LE((guint64)g_get_monotonic_time());
+        guint16 n = (guint16)MIN(map.size, G_MAXUINT16), le = GUINT16_TO_LE(n);
+
+        fwrite(&t, sizeof(t), 1, m->rx_dump);
+        fwrite(&le, sizeof(le), 1, m->rx_dump);
+        fwrite(map.data, 1, n, m->rx_dump);
+        gst_buffer_unmap(buf, &map);
+    }
+    return GST_PAD_PROBE_OK;
+}
+
 static GstPadProbeReturn count_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
 {
     (void)pad; (void)info;
@@ -149,11 +173,28 @@ static void count_packets(GstElement *el, const char *pad_name, gint *counter)
     }
 }
 
+void ims_media_rx_stats(ImsMedia *m, guint *received, guint64 *played)
+{
+    GstElement *jb = m->pipe ? gst_bin_get_by_name(GST_BIN(m->pipe), "jb") : NULL;
+    GstStructure *st = NULL;
+
+    *received = (guint)g_atomic_int_get(&m->rx_packets);
+    *played = 0;
+    if (jb) {
+        g_object_get(jb, "stats", &st, NULL);
+        gst_object_unref(jb);
+    }
+    if (st) {
+        gst_structure_get_uint64(st, "num-pushed", played);
+        gst_structure_free(st);
+    }
+}
+
 static void log_stats(ImsMedia *m, const char *when)
 {
     GstElement *jb = m->pipe ? gst_bin_get_by_name(GST_BIN(m->pipe), "jb") : NULL;
     GstStructure *st = NULL;
-    guint64 pushed = 0, lost = 0, late = 0, jitter = 0;
+    guint64 pushed = 0, lost = 0, late = 0, dup = 0, jitter = 0;
 
     g_message("media %s: %d RTP packets sent, %d received, %d dropped", when,
               g_atomic_int_get(&m->tx_packets), g_atomic_int_get(&m->rx_packets),
@@ -168,10 +209,12 @@ static void log_stats(ImsMedia *m, const char *when)
         gst_structure_get_uint64(st, "num-pushed", &pushed);
         gst_structure_get_uint64(st, "num-lost", &lost);
         gst_structure_get_uint64(st, "num-late", &late);
+        gst_structure_get_uint64(st, "num-duplicates", &dup);
         gst_structure_get_uint64(st, "avg-jitter", &jitter);
         g_message("media %s: jitter buffer %" G_GUINT64_FORMAT " played, %" G_GUINT64_FORMAT
-                  " lost, %" G_GUINT64_FORMAT " late, jitter %" G_GUINT64_FORMAT " ms",
-                  when, pushed, lost, late, jitter / GST_MSECOND);
+                  " lost, %" G_GUINT64_FORMAT " late, %" G_GUINT64_FORMAT
+                  " duplicates, jitter %" G_GUINT64_FORMAT " ms",
+                  when, pushed, lost, late, dup, jitter / GST_MSECOND);
         gst_structure_free(st);
     }
     {
@@ -252,6 +295,8 @@ static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer data)
 gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
 {
     gboolean wb = !g_strcmp0(remote->codec, "AMR-WB");
+    const char *jb_env = g_getenv("IMSD_JITTER_MS");
+    guint jb_ms = jb_env ? (guint)CLAMP(g_ascii_strtoll(jb_env, NULL, 10), 20, 1000) : 80;
     g_autofree char *desc = NULL, *dtmf = NULL;
     GstElement *rx, *tx;
 
@@ -282,7 +327,14 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
         dtmf = g_strdup_printf(" rtpdtmfsrc name=dtmf clock-rate=%u pt=%d packet-redundancy=3 ! "
                                "application/x-rtp,clock-rate=%u ! mux.priority_sink_0",
                                remote->clock, remote->dtmf_pt, remote->clock);
-    /* transmit: mic -> AMR -> RTP (+ DTMF events) -> udp
+    /* The jitter buffer does not drop on latency: it measures what it holds
+     * by RTP timestamps, and across the far end's silences (SID every
+     * 160 ms) that ran past the latency with only a few packets held, so it
+     * threw speech away that was on time: 236 of 1620 packets in a 50 s
+     * call (A3 2015), choppy on the A3, none of it counted as lost or late.
+     * Replayed on the A3 with the call's own packet timing: 48 of 774
+     * thrown away with it, 0 of 792 without.
+     * transmit: mic -> AMR -> RTP (+ DTMF events) -> udp
      * receive: udp -> jitter buffer -> only the voice payload -> speaker
      * The speaker plays by the timestamps (sync=true): unsynced, every gap
      * (a lost packet, the far end's silence) ran PulseAudio's buffer dry and
@@ -296,13 +348,13 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
         "udpsink name=tx sync=false async=false%s "
         "udpsrc name=rx caps=\"application/x-rtp,media=audio,clock-rate=%u,"
         "encoding-name=%s,octet-align=(string)1,payload=%d\" ! "
-        "rtpjitterbuffer name=jb latency=80 drop-on-latency=true ! rtpptdemux name=demux "
+        "rtpjitterbuffer name=jb latency=%u ! rtpptdemux name=demux "
         "demux.src_%d ! rtpamrdepay ! %s ! audioconvert ! audioresample ! "
         "capsfilter name=far caps=audio/x-raw,format=S16LE,rate=%u,channels=1 ! "
         "pulsesink device=" PLAYBACK_DEVICE " sync=true buffer-time=100000 latency-time=10000",
         remote->clock, wb ? "voamrwbenc" : "amrnbenc", remote->pt,
         dtmf ? dtmf : "",
-        remote->clock, remote->codec, remote->pt,
+        remote->clock, remote->codec, remote->pt, jb_ms,
         remote->pt, wb ? "amrwbdec" : "amrnbdec", remote->clock);
     m->pipe = gst_parse_launch(desc, error);
     if (!m->pipe)
@@ -315,6 +367,11 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
     g_atomic_int_set(&m->rx_packets, 0);
     g_atomic_int_set(&m->tx_packets, 0);
     count_packets(rx, "src", &m->rx_packets);
+    if (g_getenv("IMSD_RX_DUMP")) {
+        m->rx_dump = fopen(g_getenv("IMSD_RX_DUMP"), "wb");
+        if (m->rx_dump)
+            add_probe(rx, "src", rx_dump_cb, m);
+    }
     count_packets(tx, "sink", &m->tx_packets);
     m->amr_pt = remote->pt;
     m->amr_wb = wb;
@@ -422,6 +479,9 @@ void ims_media_stop(ImsMedia *m)
     /* after the pipeline: its streaming threads used the canceller */
     ims_aec_free(m->aec);
     m->aec = NULL;
+    if (m->rx_dump)
+        fclose(m->rx_dump);
+    m->rx_dump = NULL;
     m->dtmf_on = FALSE;
 }
 
