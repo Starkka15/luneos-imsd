@@ -38,7 +38,7 @@ struct _ImsMedia {
     gint bad_packets;
     /* echo canceller between what is played and the mic; NULL when off */
     ImsAec *aec;
-    FILE *rx_dump;              /* IMSD_RX_DUMP: received RTP, for analysis */
+    FILE *rx_dump, *tx_dump;    /* IMSD_RX_DUMP, IMSD_TX_DUMP: RTP, for analysis */
 };
 
 /* AMR payload format conversion at the UDP boundary. Other payload types
@@ -134,23 +134,24 @@ static GstPadProbeReturn aec_near_cb(GstPad *pad, GstPadProbeInfo *info, gpointe
     return GST_PAD_PROBE_OK;
 }
 
-/* IMSD_RX_DUMP=file: each received packet as arrival time (us, 8 bytes),
- * length (2 bytes) and the RTP packet, little endian, to compare what was
- * received with what was played. */
-static GstPadProbeReturn rx_dump_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+/* IMSD_RX_DUMP=file, IMSD_TX_DUMP=file: each packet received or sent as
+ * the time (us, 8 bytes), length (2 bytes) and the RTP packet, little
+ * endian: to compare what was received with what was played, and to
+ * measure the echo in what was sent. */
+static GstPadProbeReturn dump_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
 {
-    ImsMedia *m = data;
+    FILE *f = data;
     GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
     GstMapInfo map;
 
     (void)pad;
-    if (m->rx_dump && buf && gst_buffer_map(buf, &map, GST_MAP_READ)) {
+    if (f && buf && gst_buffer_map(buf, &map, GST_MAP_READ)) {
         guint64 t = GUINT64_TO_LE((guint64)g_get_monotonic_time());
         guint16 n = (guint16)MIN(map.size, G_MAXUINT16), le = GUINT16_TO_LE(n);
 
-        fwrite(&t, sizeof(t), 1, m->rx_dump);
-        fwrite(&le, sizeof(le), 1, m->rx_dump);
-        fwrite(map.data, 1, n, m->rx_dump);
+        fwrite(&t, sizeof(t), 1, f);
+        fwrite(&le, sizeof(le), 1, f);
+        fwrite(map.data, 1, n, f);
         gst_buffer_unmap(buf, &map);
     }
     return GST_PAD_PROBE_OK;
@@ -370,7 +371,12 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
     if (g_getenv("IMSD_RX_DUMP")) {
         m->rx_dump = fopen(g_getenv("IMSD_RX_DUMP"), "wb");
         if (m->rx_dump)
-            add_probe(rx, "src", rx_dump_cb, m);
+            add_probe(rx, "src", dump_cb, m->rx_dump);
+    }
+    if (g_getenv("IMSD_TX_DUMP")) {
+        m->tx_dump = fopen(g_getenv("IMSD_TX_DUMP"), "wb");
+        if (m->tx_dump)
+            add_probe(tx, "sink", dump_cb, m->tx_dump);
     }
     count_packets(tx, "sink", &m->tx_packets);
     m->amr_pt = remote->pt;
@@ -481,7 +487,9 @@ void ims_media_stop(ImsMedia *m)
     m->aec = NULL;
     if (m->rx_dump)
         fclose(m->rx_dump);
-    m->rx_dump = NULL;
+    if (m->tx_dump)
+        fclose(m->tx_dump);
+    m->rx_dump = m->tx_dump = NULL;
     m->dtmf_on = FALSE;
 }
 
