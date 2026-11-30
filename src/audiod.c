@@ -24,6 +24,8 @@ void ims_audiod_init(GMainContext *ctx)
     LSError err;
 
     LSErrorInit(&err);
+    if (!ctx)
+        ctx = g_main_context_default();
     if (!LSRegister(SERVICE_NAME, &ls, &err) ||
         !LSGmainContextAttach(ls, ctx, &err)) {
         g_warning("luna bus: %s; audiod will not hear of calls", err.message);
