@@ -539,8 +539,12 @@ static guint contact_expires(ImsReg *reg, osip_message_t *msg)
         if (!osip_contact_param_get_byname(c, "expires", &p) && p && p->gvalue)
             return (guint)strtoul(p->gvalue, NULL, 10);
     }
-    if (msg->expires && msg->expires->hvalue)
-        return (guint)strtoul(msg->expires->hvalue, NULL, 10);
+    {
+        g_autofree char *e = header(msg, "expires", 0);
+
+        if (e)
+            return (guint)strtoul(e, NULL, 10);
+    }
     return 0;
 }
 

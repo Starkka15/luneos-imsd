@@ -8,6 +8,7 @@
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
  */
+#define _GNU_SOURCE                    /* accept4 */
 #include "imsd.h"
 
 #include <arpa/inet.h>
