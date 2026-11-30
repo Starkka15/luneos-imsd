@@ -41,7 +41,8 @@ binderext = dependency('libofonobinderpluginext', required : get_option('ofono_p
 if ofono.found() and binderext.found()
   shared_module('imsd', 'ofono/imsd_plugin.c',
     name_prefix : '',
-    dependencies : [glib, gio, ofono, binderext],
+    # ofono.pc's Libs carry libtool flags (-module -avoid-version): headers only
+    dependencies : [glib, gio, ofono.partial_dependency(compile_args : true), binderext],
     install : true,
     install_dir : ofono.get_variable(pkgconfig : 'plugindir'))
 endif

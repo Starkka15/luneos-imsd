@@ -12,8 +12,6 @@
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
  */
-#define OFONO_API_SUBJECT_TO_CHANGE
-
 #include <binder_ext_call_impl.h>
 #include <binder_ext_ims_impl.h>
 #include <binder_ext_plugin_impl.h>
