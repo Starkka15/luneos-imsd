@@ -1,0 +1,218 @@
+/*
+ * luneos-imsd: IMS client for modems that do no IMS themselves
+ *
+ * Follows /run/luneos-vowifi/ims.env (the ePDG tunnel from luneos-vowifi),
+ * registers to the operator's IMS over it, and publishes the registration
+ * on the system bus as org.webosports.Ims.
+ *
+ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "imsd.h"
+
+#include <glib-unix.h>
+#include <signal.h>
+
+#define BUS_NAME "org.webosports.Ims"
+#define OBJ_PATH "/org/webosports/Ims"
+#define IFACE "org.webosports.Ims.Registration"
+#define ENV_POLL_S 5
+
+static const char introspection[] =
+    "<node>"
+    "  <interface name='" IFACE "'>"
+    "    <property name='State' type='s' access='read'/>"
+    "    <property name='AssociatedUris' type='as' access='read'/>"
+    "    <property name='Pcscf' type='s' access='read'/>"
+    "  </interface>"
+    "</node>";
+
+typedef struct {
+    GMainLoop *loop;
+    GDBusConnection *bus;
+    ImsReg *reg;
+    char *env_path;
+    ImsEnv *env;
+    guint reg_obj;
+    gboolean stopping;
+} Imsd;
+
+static GVariant *prop_value(Imsd *d, const char *name)
+{
+    if (!g_strcmp0(name, "State"))
+        return g_variant_new_string(ims_reg_state_name(ims_reg_state(d->reg)));
+    if (!g_strcmp0(name, "AssociatedUris")) {
+        const char *const *u = ims_reg_associated_uris(d->reg);
+        const char *const none[] = { NULL };
+
+        return g_variant_new_strv(u ? u : none, -1);
+    }
+    if (!g_strcmp0(name, "Pcscf")) {
+        const char *p = ims_reg_pcscf(d->reg);
+
+        return g_variant_new_string(p ? p : "");
+    }
+    return NULL;
+}
+
+static GVariant *get_property(GDBusConnection *c, const char *sender,
+                              const char *path, const char *iface,
+                              const char *name, GError **error, gpointer data)
+{
+    GVariant *v = prop_value(data, name);
+
+    (void)c; (void)sender; (void)path; (void)iface;
+    if (!v)
+        g_set_error(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY,
+                    "no property %s", name);
+    return v;
+}
+
+static const GDBusInterfaceVTable vtable = { NULL, get_property, NULL, { 0 } };
+
+static void state_changed(ImsReg *reg, ImsRegState state, gpointer data)
+{
+    Imsd *d = data;
+    GVariantBuilder b;
+
+    (void)reg; (void)state;
+    if (!d->bus || !d->reg_obj)
+        return;
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&b, "{sv}", "State", prop_value(d, "State"));
+    g_variant_builder_add(&b, "{sv}", "AssociatedUris", prop_value(d, "AssociatedUris"));
+    g_variant_builder_add(&b, "{sv}", "Pcscf", prop_value(d, "Pcscf"));
+    g_dbus_connection_emit_signal(d->bus, NULL, OBJ_PATH,
+                                  "org.freedesktop.DBus.Properties",
+                                  "PropertiesChanged",
+                                  g_variant_new("(sa{sv}as)", IFACE, &b, NULL),
+                                  NULL);
+}
+
+static void check_env(Imsd *d)
+{
+    GError *error = NULL;
+    ImsEnv *env;
+
+    if (d->stopping)
+        return;
+    env = ims_env_load(d->env_path, &error);
+    if (!env) {
+        if (d->env) {
+            g_message("tunnel gone (%s)", error->message);
+            ims_env_free(d->env);
+            d->env = NULL;
+            ims_reg_stop(d->reg, NULL, NULL);
+        }
+        g_clear_error(&error);
+        return;
+    }
+    if (d->env && ims_env_equal(d->env, env)) {
+        ims_env_free(env);
+        return;
+    }
+    g_message("tunnel %s: inner address %s, %d P-CSCF(s)",
+              d->env ? "changed" : "up", env->vip, env->n_pcscf);
+    ims_env_free(d->env);
+    d->env = env;
+    ims_reg_start(d->reg, env);
+}
+
+static gboolean poll_env(gpointer data)
+{
+    check_env(data);
+    return G_SOURCE_CONTINUE;
+}
+
+static void stopped(gpointer data)
+{
+    Imsd *d = data;
+
+    g_main_loop_quit(d->loop);
+}
+
+static gboolean on_signal(gpointer data)
+{
+    Imsd *d = data;
+
+    if (d->stopping)
+        return G_SOURCE_CONTINUE;
+    d->stopping = TRUE;
+    g_message("stopping");
+    ims_reg_stop(d->reg, G_CALLBACK(stopped), d);
+    return G_SOURCE_CONTINUE;
+}
+
+static void name_lost(GDBusConnection *c, const char *name, gpointer data)
+{
+    Imsd *d = data;
+
+    (void)c;
+    g_warning("lost or could not own %s", name);
+    g_main_loop_quit(d->loop);
+}
+
+int main(int argc, char **argv)
+{
+    Imsd d = { 0 };
+    g_autofree char *modem = NULL;
+    GError *error = NULL;
+    GDBusNodeInfo *info;
+    GOptionContext *ctx;
+    GOptionEntry entries[] = {
+        { "modem", 'm', 0, G_OPTION_ARG_STRING, &modem,
+          "oFono modem path (default: the first online modem)", "PATH" },
+        { "env", 'e', 0, G_OPTION_ARG_FILENAME, &d.env_path,
+          "tunnel description from luneos-vowifi", "FILE" },
+        { NULL, 0, 0, 0, NULL, NULL, NULL }
+    };
+    guint owner;
+
+    ctx = g_option_context_new("- IMS client over the VoWiFi tunnel");
+    g_option_context_add_main_entries(ctx, entries, NULL);
+    if (!g_option_context_parse(ctx, &argc, &argv, &error)) {
+        g_printerr("%s\n", error->message);
+        return 2;
+    }
+    g_option_context_free(ctx);
+    if (!d.env_path)
+        d.env_path = g_strdup("/run/luneos-vowifi/ims.env");
+
+    signal(SIGPIPE, SIG_IGN);
+    d.loop = g_main_loop_new(NULL, FALSE);
+    d.bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
+    if (!d.bus) {
+        g_printerr("system bus: %s\n", error->message);
+        return 1;
+    }
+    d.reg = ims_reg_new(d.bus, modem, state_changed, &d);
+
+    info = g_dbus_node_info_new_for_xml(introspection, NULL);
+    d.reg_obj = g_dbus_connection_register_object(d.bus, OBJ_PATH,
+                                                  info->interfaces[0], &vtable,
+                                                  &d, NULL, &error);
+    g_dbus_node_info_unref(info);
+    if (!d.reg_obj) {
+        g_printerr("register object: %s\n", error->message);
+        return 1;
+    }
+    owner = g_bus_own_name_on_connection(d.bus, BUS_NAME,
+                                         G_BUS_NAME_OWNER_FLAGS_NONE,
+                                         NULL, name_lost, &d, NULL);
+
+    g_unix_signal_add(SIGTERM, on_signal, &d);
+    g_unix_signal_add(SIGINT, on_signal, &d);
+    g_timeout_add_seconds(ENV_POLL_S, poll_env, &d);
+    check_env(&d);
+
+    g_main_loop_run(d.loop);
+
+    g_bus_unown_name(owner);
+    g_dbus_connection_unregister_object(d.bus, d.reg_obj);
+    ims_reg_free(d.reg);
+    ims_env_free(d.env);
+    g_object_unref(d.bus);
+    g_main_loop_unref(d.loop);
+    g_free(d.env_path);
+    return 0;
+}

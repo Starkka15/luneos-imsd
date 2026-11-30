@@ -1,0 +1,15 @@
+[Unit]
+Description=IMS client over the VoWiFi tunnel
+# set by luneos-device-config when deviceinfo_vowifi_userspace="true"
+ConditionPathExists=/run/luneos-device/vowifi-userspace
+After=luneos-vowifi.service ofono.service dbus.service
+Wants=luneos-vowifi.service
+
+[Service]
+ExecStart=/usr/sbin/luneos-imsd
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,849 @@
+/*
+ * IMS registration with IMS-AKA and sec-agree (TS 24.229 5.1.1, TS 33.203)
+ *
+ *   REGISTER (unprotected, Security-Client)  -> 401 + challenge + Security-Server
+ *   AKA on the USIM (resync once with AUTS)  -> IPsec SAs to the P-CSCF
+ *   REGISTER (protected, TCP, Security-Verify) -> 200 OK
+ *   refresh before expiry; de-REGISTER on stop
+ *
+ * Failures back off (60 s doubling to 1 h). Two final rejections in a row
+ * (403 and the like) stop registration until the tunnel changes, so a
+ * misconfiguration cannot get the SIM barred.
+ *
+ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "imsd.h"
+
+#include <osipparser2/osip_parser.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define UDP_LIMIT 1300                 /* TS 24.229 / RFC 3261 18.1.1 */
+#define RESPONSE_TIMEOUT_S 32          /* 64*T1 */
+#define BACKOFF_MIN_S 60
+#define BACKOFF_MAX_S 3600
+#define MAX_REJECTIONS 2
+#define DEFAULT_EXPIRES 600000
+#define SA_REQID_BASE 0x4d530000u      /* our reqids, apart from charon's */
+
+typedef enum {
+    STEP_NONE,
+    STEP_INITIAL,         /* unprotected REGISTER outstanding */
+    STEP_PROTECTED,       /* protected REGISTER outstanding */
+    STEP_REFRESH,         /* protected re-REGISTER outstanding */
+    STEP_DEREGISTER,
+    STEP_AKA              /* waiting for the SIM */
+} Step;
+
+struct _ImsReg {
+    GDBusConnection *bus;
+    char *modem;
+    ImsRegStateFunc changed;
+    gpointer user_data;
+    ImsRegState state;
+
+    ImsEnv *env;
+    ImsSim *sim;
+    int pcscf_idx;
+    char *domain, *impi, *impu, *instance;
+
+    ImsTransport *tp;
+    guint16 port_uc, port_us;
+    guint32 spi_uc, spi_us;
+    ImsSaSet *sa;
+    ImsSecMech chosen;
+    char *security_verify;            /* the Security-Server value, verbatim */
+
+    char *call_id, *from_tag;
+    guint32 cseq;
+    Step step;
+    guint32 pending_cseq;
+    ImsChallenge chal;
+    guint8 res[16];
+    gsize res_len;
+    guint32 nc;
+    gboolean resynced;
+    guint aka_serial;                 /* drops stale AKA replies */
+
+    char **assoc;
+    char *service_route;
+    guint expires;
+
+    guint timeout;                    /* response timeout */
+    guint timer;                      /* refresh / retry */
+    guint backoff;
+    int rejections;
+    gboolean halted;
+
+    GCallback stop_done;
+    gpointer stop_data;
+};
+
+static void send_register(ImsReg *reg, Step step);
+
+const char *ims_reg_state_name(ImsRegState s)
+{
+    switch (s) {
+    case IMS_REG_IDLE: return "idle";
+    case IMS_REG_REGISTERING: return "registering";
+    case IMS_REG_REGISTERED: return "registered";
+    case IMS_REG_FAILED: return "failed";
+    }
+    return "unknown";
+}
+
+static void set_state(ImsReg *reg, ImsRegState s)
+{
+    if (reg->state == s)
+        return;
+    g_message("registration: %s -> %s", ims_reg_state_name(reg->state),
+              ims_reg_state_name(s));
+    reg->state = s;
+    if (reg->changed)
+        reg->changed(reg, s, reg->user_data);
+}
+
+static void clear_timer(guint *id)
+{
+    if (*id) {
+        g_source_remove(*id);
+        *id = 0;
+    }
+}
+
+static gboolean free_transport_idle(gpointer data)
+{
+    ims_transport_free(data);
+    return G_SOURCE_REMOVE;
+}
+
+static void teardown(ImsReg *reg)
+{
+    clear_timer(&reg->timeout);
+    clear_timer(&reg->timer);
+    reg->aka_serial++;
+    reg->step = STEP_NONE;
+    if (reg->sa) {
+        ims_sa_set_free(reg->sa);
+        reg->sa = NULL;
+    }
+    /* teardown can run from inside the transport's receive callback, so the
+     * transport goes away from an idle callback; on_recv ignores it until */
+    if (reg->tp) {
+        g_idle_add(free_transport_idle, reg->tp);
+        reg->tp = NULL;
+    }
+    ims_sec_mech_clear(&reg->chosen);
+    g_clear_pointer(&reg->security_verify, g_free);
+    ims_challenge_clear(&reg->chal);
+    memset(reg->res, 0, sizeof(reg->res));
+    g_clear_pointer(&reg->call_id, g_free);
+    g_clear_pointer(&reg->from_tag, g_free);
+    g_clear_pointer(&reg->assoc, g_strfreev);
+    g_clear_pointer(&reg->service_route, g_free);
+    ims_sim_free(reg->sim);
+    reg->sim = NULL;
+    g_clear_pointer(&reg->domain, g_free);
+    g_clear_pointer(&reg->impi, g_free);
+    g_clear_pointer(&reg->impu, g_free);
+    g_clear_pointer(&reg->instance, g_free);
+}
+
+static const char *pcscf(ImsReg *reg)
+{
+    return reg->env->pcscf[reg->pcscf_idx % reg->env->n_pcscf];
+}
+
+/* ------------------------------------------------------------ retries */
+
+static gboolean retry_cb(gpointer data)
+{
+    ImsReg *reg = data;
+    ImsEnv *env = reg->env;
+
+    reg->timer = 0;
+    reg->env = NULL;
+    teardown(reg);
+    reg->env = env;
+    ims_reg_start(reg, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static void fail(ImsReg *reg, gboolean rejection, const char *why)
+{
+    clear_timer(&reg->timeout);
+    if (reg->sa) {
+        ims_sa_set_free(reg->sa);
+        reg->sa = NULL;
+    }
+    reg->step = STEP_NONE;
+    set_state(reg, IMS_REG_FAILED);
+    if (rejection && ++reg->rejections >= MAX_REJECTIONS) {
+        g_warning("registration rejected %d times (%s); not retrying until "
+                  "the tunnel changes", reg->rejections, why);
+        reg->halted = TRUE;
+        return;
+    }
+    if (!rejection)
+        reg->pcscf_idx++;              /* try the next P-CSCF */
+    g_warning("registration failed (%s); retrying in %u s", why, reg->backoff);
+    clear_timer(&reg->timer);
+    reg->timer = g_timeout_add_seconds(reg->backoff, retry_cb, reg);
+    reg->backoff = MIN(reg->backoff * 2, BACKOFF_MAX_S);
+}
+
+static gboolean response_timeout(gpointer data)
+{
+    ImsReg *reg = data;
+
+    reg->timeout = 0;
+    if (reg->step == STEP_DEREGISTER) {
+        g_message("no answer to de-REGISTER");
+        reg->step = STEP_NONE;
+        if (reg->stop_done) {
+            GCallback cb = reg->stop_done;
+
+            reg->stop_done = NULL;
+            teardown(reg);
+            set_state(reg, IMS_REG_IDLE);
+            ((void (*)(gpointer))cb)(reg->stop_data);
+        }
+        return G_SOURCE_REMOVE;
+    }
+    fail(reg, FALSE, "no response from the P-CSCF");
+    return G_SOURCE_REMOVE;
+}
+
+/* ------------------------------------------------------------ message */
+
+static char *security_client(ImsReg *reg)
+{
+    /* two offers keep the unprotected REGISTER under the UDP limit */
+    return g_strdup_printf(
+        "ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;spi-c=%u;spi-s=%u;port-c=%u;port-s=%u, "
+        "ipsec-3gpp;alg=hmac-sha-1-96;ealg=aes-cbc;spi-c=%u;spi-s=%u;port-c=%u;port-s=%u",
+        reg->spi_uc, reg->spi_us, reg->port_uc, reg->port_us,
+        reg->spi_uc, reg->spi_us, reg->port_uc, reg->port_us);
+}
+
+static char *build_register(ImsReg *reg, const char *transport,
+                            const char *authorization, gboolean verify,
+                            guint expires)
+{
+    GString *m = g_string_new(NULL);
+    g_autofree char *branch = ims_random_token(8);
+    g_autofree char *sec = security_client(reg);
+
+    reg->cseq++;
+    g_string_append_printf(m, "REGISTER sip:%s SIP/2.0\r\n", reg->domain);
+    g_string_append_printf(m, "Via: SIP/2.0/%s %s:%u;branch=z9hG4bK%s;rport\r\n",
+                           transport, reg->env->vip, reg->port_us, branch);
+    g_string_append(m, "Max-Forwards: 70\r\n");
+    g_string_append_printf(m, "From: <%s>;tag=%s\r\n", reg->impu, reg->from_tag);
+    g_string_append_printf(m, "To: <%s>\r\n", reg->impu);
+    g_string_append_printf(m, "Call-ID: %s\r\n", reg->call_id);
+    g_string_append_printf(m, "CSeq: %u REGISTER\r\n", reg->cseq);
+    g_string_append_printf(m, "Contact: <sip:%s@%s:%u>;expires=%u",
+                           reg->sim->imsi, reg->env->vip, reg->port_us, expires);
+    if (reg->instance)
+        g_string_append_printf(m, ";+sip.instance=\"<%s>\"", reg->instance);
+    /* No +g.3gpp.icsi-ref mmtel / +g.3gpp.smsip yet: until calls and SMS are
+     * handled here the network must keep routing them to the CS side. */
+    g_string_append(m, "\r\n");
+    g_string_append_printf(m, "Expires: %u\r\n", expires);
+    g_string_append_printf(m, "Authorization: %s\r\n", authorization);
+    g_string_append_printf(m, "Security-Client: %s\r\n", sec);
+    if (verify && reg->security_verify)
+        g_string_append_printf(m, "Security-Verify: %s\r\n", reg->security_verify);
+    g_string_append(m, "Require: sec-agree\r\nProxy-Require: sec-agree\r\n"
+                       "Supported: path, sec-agree\r\n"
+                       "Allow: INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, NOTIFY, MESSAGE, OPTIONS\r\n"
+                       "User-Agent: luneos-imsd/" IMSD_VERSION "\r\n"
+                       "Content-Length: 0\r\n\r\n");
+    return g_string_free(m, FALSE);
+}
+
+static char *initial_authorization(ImsReg *reg)
+{
+    return g_strdup_printf("Digest username=\"%s\",realm=\"%s\",uri=\"sip:%s\","
+                           "nonce=\"\",response=\"\"",
+                           reg->impi, reg->domain, reg->domain);
+}
+
+static gboolean transmit(ImsReg *reg, const char *msg, gboolean protected_path,
+                         GError **error)
+{
+    gsize len = strlen(msg);
+
+    ims_log_redacted(">> ", msg);
+    if (protected_path)
+        return ims_transport_send_tcp(reg->tp, pcscf(reg), reg->chosen.port_s,
+                                      msg, len, error);
+    if (len <= UDP_LIMIT)
+        return ims_transport_send_udp(reg->tp, FALSE, pcscf(reg), 5060, msg,
+                                      len, error);
+    return ims_transport_send_tcp(reg->tp, pcscf(reg), 5060, msg, len, error);
+}
+
+static void send_register(ImsReg *reg, Step step)
+{
+    g_autofree char *auth = NULL, *msg = NULL, *uri = NULL, *cnonce = NULL;
+    GError *error = NULL;
+    gboolean prot = step != STEP_INITIAL;
+    guint expires = step == STEP_DEREGISTER ? 0 : DEFAULT_EXPIRES;
+    const char *transport;
+
+    if (step == STEP_INITIAL) {
+        auth = initial_authorization(reg);
+    } else {
+        uri = g_strdup_printf("sip:%s", reg->domain);
+        cnonce = ims_random_token(8);
+        auth = ims_digest_authorization(&reg->chal, reg->impi, "REGISTER", uri,
+                                        reg->res, reg->res_len, ++reg->nc,
+                                        cnonce, NULL);
+    }
+    /* the Via transport has to say what the message really travels over */
+    if (prot) {
+        transport = "TCP";
+    } else {
+        g_autofree char *probe = build_register(reg, "UDP", auth, FALSE, expires);
+
+        reg->cseq--;
+        transport = strlen(probe) <= UDP_LIMIT ? "UDP" : "TCP";
+    }
+    msg = build_register(reg, transport, auth, prot, expires);
+    reg->step = step;
+    reg->pending_cseq = reg->cseq;
+    if (!transmit(reg, msg, prot, &error)) {
+        g_warning("sending REGISTER: %s", error->message);
+        g_error_free(error);
+        if (step == STEP_DEREGISTER) {
+            response_timeout(reg);
+            return;
+        }
+        fail(reg, FALSE, "send failed");
+        return;
+    }
+    clear_timer(&reg->timeout);
+    reg->timeout = g_timeout_add_seconds(step == STEP_DEREGISTER ? 4 : RESPONSE_TIMEOUT_S,
+                                         response_timeout, reg);
+}
+
+static void send_resync(ImsReg *reg, const guint8 auts[14])
+{
+    g_autofree char *b64 = g_base64_encode(auts, 14);
+    g_autofree char *extra = g_strdup_printf("auts=\"%s\"", b64);
+    g_autofree char *uri = g_strdup_printf("sip:%s", reg->domain);
+    g_autofree char *cnonce = ims_random_token(8);
+    g_autofree char *auth = NULL, *probe = NULL, *msg = NULL;
+    GError *error = NULL;
+
+    /* RFC 3310 3.4: response computed over an empty password */
+    auth = ims_digest_authorization(&reg->chal, reg->impi, "REGISTER", uri,
+                                    NULL, 0, 1, cnonce, extra);
+    probe = build_register(reg, "UDP", auth, FALSE, DEFAULT_EXPIRES);
+    reg->cseq--;
+    msg = build_register(reg, strlen(probe) <= UDP_LIMIT ? "UDP" : "TCP", auth,
+                         FALSE, DEFAULT_EXPIRES);
+    reg->step = STEP_INITIAL;
+    reg->pending_cseq = reg->cseq;
+    if (!transmit(reg, msg, FALSE, &error)) {
+        g_warning("sending resync REGISTER: %s", error->message);
+        g_error_free(error);
+        fail(reg, FALSE, "send failed");
+        return;
+    }
+    clear_timer(&reg->timeout);
+    reg->timeout = g_timeout_add_seconds(RESPONSE_TIMEOUT_S, response_timeout, reg);
+}
+
+/* ---------------------------------------------------------------- AKA */
+
+typedef struct {
+    ImsReg *reg;
+    guint serial;
+} AkaCtx;
+
+static void aka_done(const ImsAka *aka, gpointer data)
+{
+    AkaCtx *ctx = data;
+    ImsReg *reg = ctx->reg;
+    GError *error = NULL;
+    ImsSaSet *set;
+
+    if (ctx->serial != reg->aka_serial) {
+        g_free(ctx);
+        return;
+    }
+    g_free(ctx);
+    if (aka->result == IMS_AKA_SYNC_FAILURE) {
+        if (reg->resynced) {
+            fail(reg, TRUE, "second AKA sync failure");
+            return;
+        }
+        reg->resynced = TRUE;
+        g_message("SIM reports an AKA sequence failure; resynchronising");
+        send_resync(reg, aka->auts);
+        return;
+    }
+    if (aka->result != IMS_AKA_OK) {
+        fail(reg, FALSE, aka->error ? aka->error : "AKA failed");
+        return;
+    }
+    memcpy(reg->res, aka->res, aka->res_len);
+    reg->res_len = aka->res_len;
+    reg->nc = 0;
+
+    set = g_new0(ImsSaSet, 1);
+    set->ue = g_strdup(reg->env->vip);
+    set->pcscf = g_strdup(pcscf(reg));
+    set->tunnel_local = g_strdup(reg->env->local);
+    set->tunnel_remote = g_strdup(reg->env->epdg);
+    set->tunnel_reqid = reg->env->reqid;
+    set->port_uc = reg->port_uc;
+    set->port_us = reg->port_us;
+    set->port_pc = reg->chosen.port_c;
+    set->port_ps = reg->chosen.port_s;
+    set->spi_uc = reg->spi_uc;
+    set->spi_us = reg->spi_us;
+    set->spi_pc = reg->chosen.spi_c;
+    set->spi_ps = reg->chosen.spi_s;
+    set->alg = g_strdup(reg->chosen.alg);
+    set->ealg = g_strdup(reg->chosen.ealg);
+    memcpy(set->ik, aka->ik, 16);
+    memcpy(set->ck, aka->ck, 16);
+    set->reqid_base = SA_REQID_BASE;
+    if (reg->sa) {
+        ims_sa_set_free(reg->sa);
+        reg->sa = NULL;
+    }
+    if (!ims_xfrm_install(set, &error)) {
+        g_warning("installing the IMS SAs: %s", error->message);
+        g_error_free(error);
+        ims_sa_set_free(set);
+        fail(reg, FALSE, "xfrm");
+        return;
+    }
+    reg->sa = set;
+    g_message("IMS SAs installed (%s/%s, P-CSCF ports %u/%u)", set->alg,
+              set->ealg, set->port_pc, set->port_ps);
+    send_register(reg, STEP_PROTECTED);
+}
+
+/* --------------------------------------------------------- responses */
+
+static char *header(osip_message_t *msg, const char *name, int idx)
+{
+    osip_header_t *h = NULL;
+    int pos = 0;
+
+    for (int n = 0; ; n++) {
+        pos = osip_message_header_get_byname(msg, name, pos, &h);
+        if (pos < 0 || !h)
+            return NULL;
+        if (n == idx)
+            return h->hvalue ? g_strdup(h->hvalue) : NULL;
+        pos++;
+    }
+}
+
+static char *all_headers(osip_message_t *msg, const char *name)
+{
+    GString *s = g_string_new(NULL);
+    char *v;
+
+    for (int i = 0; (v = header(msg, name, i)); i++) {
+        if (s->len)
+            g_string_append(s, ", ");
+        g_string_append(s, v);
+        g_free(v);
+    }
+    return g_string_free(s, s->len == 0);
+}
+
+static void handle_401(ImsReg *reg, osip_message_t *msg)
+{
+    osip_www_authenticate_t *wa = NULL;
+    char *wastr = NULL;
+    g_autofree char *secsrv = NULL;
+    GArray *mechs;
+    gsize nlen = 0;
+    guchar *nonce;
+    AkaCtx *ctx;
+
+    ims_challenge_clear(&reg->chal);
+    if (osip_message_get_www_authenticate(msg, 0, &wa) < 0 || !wa ||
+        osip_www_authenticate_to_str(wa, &wastr) != 0 ||
+        !ims_challenge_parse(wastr, &reg->chal)) {
+        osip_free(wastr);
+        fail(reg, TRUE, "401 without a usable challenge");
+        return;
+    }
+    osip_free(wastr);
+    if (reg->chal.algorithm && g_ascii_strcasecmp(reg->chal.algorithm, "AKAv1-MD5")) {
+        fail(reg, TRUE, "challenge is not AKAv1-MD5");
+        return;
+    }
+    secsrv = all_headers(msg, "security-server");
+    if (!secsrv) {
+        fail(reg, TRUE, "401 without Security-Server");
+        return;
+    }
+    mechs = ims_sec_parse(secsrv);
+    ims_sec_mech_clear(&reg->chosen);
+    for (guint i = 0; i < mechs->len; i++) {
+        ImsSecMech *m = &g_array_index(mechs, ImsSecMech, i);
+
+        if (ims_sec_supported(m) && (!reg->chosen.alg || m->q > reg->chosen.q)) {
+            ims_sec_mech_clear(&reg->chosen);
+            reg->chosen = *m;
+            reg->chosen.alg = g_strdup(m->alg);
+            reg->chosen.ealg = g_strdup(m->ealg);
+        }
+    }
+    g_array_free(mechs, TRUE);
+    if (!reg->chosen.alg) {
+        fail(reg, TRUE, "no supported Security-Server mechanism");
+        return;
+    }
+    g_free(reg->security_verify);
+    reg->security_verify = g_strdup(secsrv);
+
+    nonce = g_base64_decode(reg->chal.nonce, &nlen);
+    if (nlen < 32) {
+        g_free(nonce);
+        fail(reg, TRUE, "AKA nonce too short");
+        return;
+    }
+    ctx = g_new0(AkaCtx, 1);
+    ctx->reg = reg;
+    ctx->serial = ++reg->aka_serial;
+    reg->step = STEP_AKA;
+    clear_timer(&reg->timeout);
+    ims_sim_aka(reg->bus, reg->sim, nonce, nonce + 16, aka_done, ctx);
+    g_free(nonce);
+}
+
+static guint contact_expires(ImsReg *reg, osip_message_t *msg)
+{
+    osip_contact_t *c = NULL;
+    g_autofree char *mine = g_strdup_printf("%s", reg->env->vip);
+
+    for (int i = 0; !osip_message_get_contact(msg, i, &c) && c; i++) {
+        osip_generic_param_t *p = NULL;
+
+        if (!c->url || g_strcmp0(c->url->host, mine) ||
+            !c->url->port || (guint)atoi(c->url->port) != reg->port_us)
+            continue;
+        if (!osip_contact_param_get_byname(c, "expires", &p) && p && p->gvalue)
+            return (guint)strtoul(p->gvalue, NULL, 10);
+    }
+    if (msg->expires && msg->expires->hvalue)
+        return (guint)strtoul(msg->expires->hvalue, NULL, 10);
+    return 0;
+}
+
+static gboolean refresh_cb(gpointer data)
+{
+    ImsReg *reg = data;
+
+    reg->timer = 0;
+    send_register(reg, STEP_REFRESH);
+    return G_SOURCE_REMOVE;
+}
+
+static void handle_200(ImsReg *reg, osip_message_t *msg)
+{
+    GPtrArray *uris = g_ptr_array_new();
+    char *v;
+    guint refresh;
+
+    reg->expires = contact_expires(reg, msg);
+    if (!reg->expires) {
+        g_ptr_array_free(uris, TRUE);
+        fail(reg, FALSE, "200 OK without our contact's expiry");
+        return;
+    }
+    for (int i = 0; (v = header(msg, "p-associated-uri", i)); i++) {
+        g_auto(GStrv) parts = g_strsplit(v, ",", -1);
+
+        for (char **p = parts; *p; p++) {
+            char *u = g_strstrip(*p);
+            char *lt = strchr(u, '<'), *gt = lt ? strchr(lt, '>') : NULL;
+
+            g_ptr_array_add(uris, lt && gt ? g_strndup(lt + 1, gt - lt - 1)
+                                           : g_strdup(u));
+        }
+        g_free(v);
+    }
+    g_ptr_array_add(uris, NULL);
+    g_strfreev(reg->assoc);
+    reg->assoc = (char **)g_ptr_array_free(uris, FALSE);
+    g_free(reg->service_route);
+    reg->service_route = all_headers(msg, "service-route");
+
+    reg->rejections = 0;
+    reg->backoff = BACKOFF_MIN_S;
+    reg->resynced = FALSE;
+    reg->step = STEP_NONE;
+    /* TS 24.229 5.1.1.4: refresh 600 s before expiry, or at half the
+     * time for short registrations */
+    refresh = reg->expires > 1200 ? reg->expires - 600 : reg->expires / 2;
+    clear_timer(&reg->timer);
+    reg->timer = g_timeout_add_seconds(MAX(refresh, 30), refresh_cb, reg);
+    g_message("registered for %u s, refresh in %u s", reg->expires,
+              MAX(refresh, 30));
+    set_state(reg, IMS_REG_REGISTERED);
+}
+
+static void handle_response(ImsReg *reg, osip_message_t *msg)
+{
+    int code = msg->status_code;
+    Step step = reg->step;
+
+    if (!msg->cseq || !msg->cseq->number || !msg->call_id ||
+        g_strcmp0(msg->cseq->method, "REGISTER") ||
+        (guint32)strtoul(msg->cseq->number, NULL, 10) != reg->pending_cseq)
+        return;
+    if (!reg->call_id || !msg->call_id->number ||
+        !g_str_has_prefix(reg->call_id, msg->call_id->number))
+        return;
+    if (code < 200)
+        return;
+    clear_timer(&reg->timeout);
+
+    if (step == STEP_DEREGISTER) {
+        GCallback cb = reg->stop_done;
+
+        g_message("de-REGISTER: %d", code);
+        reg->stop_done = NULL;
+        teardown(reg);
+        set_state(reg, IMS_REG_IDLE);
+        if (cb)
+            ((void (*)(gpointer))cb)(reg->stop_data);
+        return;
+    }
+    if (code == 401 && step == STEP_INITIAL) {
+        handle_401(reg, msg);
+    } else if (code == 401 && step == STEP_REFRESH) {
+        /* re-authentication: start over with a fresh registration */
+        g_message("network re-authenticates; registering afresh");
+        retry_cb(reg);
+    } else if (code >= 200 && code < 300 &&
+               (step == STEP_PROTECTED || step == STEP_REFRESH)) {
+        handle_200(reg, msg);
+    } else {
+        g_autofree char *why = g_strdup_printf("%d %s", code,
+                                               msg->reason_phrase ? msg->reason_phrase : "");
+        /* 5xx/408/480/503: the P-CSCF's trouble, not ours */
+        fail(reg, code == 403 || code == 404 || code == 494 || code == 401 ||
+                  (code >= 400 && code < 500 && code != 408 && code != 480),
+             why);
+    }
+}
+
+static void reply(ImsReg *reg, osip_message_t *req, int code, ImsTpKind kind,
+                  const char *peer, guint16 pport, guint16 lport)
+{
+    osip_message_t *resp = NULL;
+    char *text = NULL;
+    size_t len = 0;
+
+    if (osip_message_init(&resp) != 0)
+        return;
+    osip_message_set_version(resp, osip_strdup("SIP/2.0"));
+    osip_message_set_status_code(resp, code);
+    osip_message_set_reason_phrase(resp, osip_strdup(osip_message_get_reason(code)));
+    for (int i = 0; ; i++) {
+        osip_via_t *via = NULL, *copy = NULL;
+
+        if (osip_message_get_via(req, i, &via) < 0 || !via)
+            break;
+        osip_via_clone(via, &copy);
+        osip_list_add(&resp->vias, copy, -1);
+    }
+    osip_from_clone(req->from, &resp->from);
+    osip_to_clone(req->to, &resp->to);
+    osip_call_id_clone(req->call_id, &resp->call_id);
+    osip_cseq_clone(req->cseq, &resp->cseq);
+    osip_message_set_content_length(resp, "0");
+    if (!osip_message_to_str(resp, &text, &len)) {
+        ims_transport_reply(reg->tp, kind, peer, pport, lport, text, len, NULL);
+        osip_free(text);
+    }
+    osip_message_free(resp);
+}
+
+static void handle_request(ImsReg *reg, osip_message_t *msg, ImsTpKind kind,
+                           const char *peer, guint16 pport, guint16 lport)
+{
+    const char *m = msg->sip_method;
+
+    if (!g_strcmp0(m, "ACK"))
+        return;
+    if (!g_strcmp0(m, "OPTIONS") || !g_strcmp0(m, "NOTIFY")) {
+        reply(reg, msg, 200, kind, peer, pport, lport);
+        return;
+    }
+    /* calls and messages are not handled yet */
+    reply(reg, msg, !g_strcmp0(m, "INVITE") ? 480 : 501, kind, peer, pport, lport);
+}
+
+static void on_recv(ImsTransport *tp, const char *data, gsize len,
+                    ImsTpKind kind, const char *peer, guint16 pport,
+                    guint16 lport, gpointer user_data)
+{
+    ImsReg *reg = user_data;
+    osip_message_t *msg = NULL;
+
+    if (tp != reg->tp)
+        return;                        /* a transport being torn down */
+    ims_log_redacted("<< ", data);
+    if (osip_message_init(&msg) != 0)
+        return;
+    if (osip_message_parse(msg, data, len) != 0) {
+        g_warning("unparsable SIP message from %s:%u", peer, pport);
+        osip_message_free(msg);
+        return;
+    }
+    if (MSG_IS_RESPONSE(msg))
+        handle_response(reg, msg);
+    else
+        handle_request(reg, msg, kind, peer, pport, lport);
+    osip_message_free(msg);
+}
+
+/* ------------------------------------------------------------- public */
+
+ImsReg *ims_reg_new(GDBusConnection *bus, const char *modem,
+                    ImsRegStateFunc changed, gpointer user_data)
+{
+    static gboolean osip_ready;
+    ImsReg *reg = g_new0(ImsReg, 1);
+
+    if (!osip_ready) {
+        parser_init();
+        osip_ready = TRUE;
+    }
+    reg->bus = g_object_ref(bus);
+    reg->modem = g_strdup(modem);
+    reg->changed = changed;
+    reg->user_data = user_data;
+    reg->backoff = BACKOFF_MIN_S;
+    return reg;
+}
+
+void ims_reg_free(ImsReg *reg)
+{
+    if (!reg)
+        return;
+    teardown(reg);
+    ims_env_free(reg->env);
+    g_object_unref(reg->bus);
+    g_free(reg->modem);
+    g_free(reg);
+}
+
+/* env NULL: restart with the current one (retry) */
+void ims_reg_start(ImsReg *reg, const ImsEnv *env)
+{
+    GError *error = NULL;
+
+    if (env) {
+        if (reg->env && ims_env_equal(reg->env, env) &&
+            (reg->state == IMS_REG_REGISTERED || reg->state == IMS_REG_REGISTERING ||
+             reg->halted || reg->timer))
+            return;
+        teardown(reg);
+        ims_env_free(reg->env);
+        reg->env = g_new0(ImsEnv, 1);
+        reg->env->vip = g_strdup(env->vip);
+        for (int i = 0; i < env->n_pcscf; i++)
+            reg->env->pcscf[i] = g_strdup(env->pcscf[i]);
+        reg->env->n_pcscf = env->n_pcscf;
+        reg->env->local = g_strdup(env->local);
+        reg->env->epdg = g_strdup(env->epdg);
+        reg->env->reqid = env->reqid;
+        reg->halted = FALSE;
+        reg->rejections = 0;
+        reg->backoff = BACKOFF_MIN_S;
+        reg->pcscf_idx = 0;
+    }
+    if (!reg->env || reg->halted)
+        return;
+
+    reg->sim = ims_sim_read(reg->bus, reg->modem, &error);
+    if (!reg->sim) {
+        g_warning("SIM: %s", error->message);
+        g_error_free(error);
+        fail(reg, FALSE, "SIM not ready");
+        return;
+    }
+    reg->domain = ims_home_domain(reg->sim);
+    reg->impi = ims_impi(reg->sim);
+    reg->impu = ims_temp_impu(reg->sim);
+    reg->instance = ims_instance_urn(reg->sim);
+
+    /* protected ports and SPIs, fresh for every registration */
+    for (int tries = 0; tries < 8 && !reg->tp; tries++) {
+        g_clear_error(&error);
+        reg->port_uc = (guint16)g_random_int_range(40000, 59998);
+        reg->port_us = reg->port_uc + 1;
+        reg->tp = ims_transport_new(reg->env->vip, reg->port_uc, reg->port_us,
+                                    on_recv, reg, &error);
+    }
+    if (!reg->tp) {
+        g_warning("transport: %s", error->message);
+        g_error_free(error);
+        fail(reg, FALSE, "no sockets");
+        return;
+    }
+    reg->spi_uc = (guint32)g_random_int_range(0x1000, G_MAXINT32);
+    do
+        reg->spi_us = (guint32)g_random_int_range(0x1000, G_MAXINT32);
+    while (reg->spi_us == reg->spi_uc);
+    {
+        g_autofree char *tok = ims_random_token(12);
+
+        reg->call_id = g_strdup_printf("%s@%s", tok, reg->env->vip);
+    }
+    reg->from_tag = ims_random_token(6);
+    reg->cseq = 0;
+    reg->resynced = FALSE;
+    set_state(reg, IMS_REG_REGISTERING);
+    g_message("registering with P-CSCF %s as %s", pcscf(reg), reg->domain);
+    send_register(reg, STEP_INITIAL);
+}
+
+void ims_reg_stop(ImsReg *reg, GCallback done, gpointer user_data)
+{
+    if (reg->state == IMS_REG_REGISTERED && reg->sa && reg->tp) {
+        reg->stop_done = done;
+        reg->stop_data = user_data;
+        clear_timer(&reg->timer);
+        send_register(reg, STEP_DEREGISTER);
+        return;
+    }
+    teardown(reg);
+    ims_env_free(reg->env);
+    reg->env = NULL;
+    set_state(reg, IMS_REG_IDLE);
+    if (done)
+        ((void (*)(gpointer))done)(user_data);
+}
+
+ImsRegState ims_reg_state(ImsReg *reg)
+{
+    return reg->state;
+}
+
+const char *const *ims_reg_associated_uris(ImsReg *reg)
+{
+    return (const char *const *)reg->assoc;
+}
+
+const char *ims_reg_pcscf(ImsReg *reg)
+{
+    return reg->env && reg->state == IMS_REG_REGISTERED ? pcscf(reg) : NULL;
+}
