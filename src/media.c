@@ -341,7 +341,14 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
      * (a lost packet, the far end's silence) ran PulseAudio's buffer dry and
      * it waited to refill, so 20% loss silenced a third of the call in
      * dropouts up to 340 ms (A3 2015); synced, a gap is only as long as it
-     * is. A steady play-out delay is also what the echo canceller needs. */
+     * is. A steady play-out delay is also what the echo canceller needs.
+     * Not slaved to the pipeline clock (slave-method=none): slaved, the
+     * switch to the speaker (the droid sink suspends and comes back with
+     * another latency) left the sink resyncing for seconds, 30-70 ms of
+     * silence every 80 ms after the switch in a real call (A3 2015, 15:16);
+     * with a steady test tone, a 40 ms hole every ~300 ms for six seconds.
+     * Unslaved, the switch left one hole and 20% packet loss played the
+     * same as slaved (11.5% silent, none over 50 ms). */
     desc = g_strdup_printf(
         "pulsesrc device=" CAPTURE_DEVICE " ! audioconvert ! audioresample ! "
         "capsfilter name=near caps=audio/x-raw,format=S16LE,rate=%u,channels=1 ! %s ! "
@@ -352,7 +359,8 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
         "rtpjitterbuffer name=jb latency=%u ! rtpptdemux name=demux "
         "demux.src_%d ! rtpamrdepay ! %s ! audioconvert ! audioresample ! "
         "capsfilter name=far caps=audio/x-raw,format=S16LE,rate=%u,channels=1 ! "
-        "pulsesink device=" PLAYBACK_DEVICE " sync=true buffer-time=100000 latency-time=10000",
+        "pulsesink device=" PLAYBACK_DEVICE " sync=true buffer-time=100000 latency-time=10000 "
+        "slave-method=none",
         remote->clock, wb ? "voamrwbenc" : "amrnbenc", remote->pt,
         dtmf ? dtmf : "",
         remote->clock, remote->codec, remote->pt, jb_ms,
