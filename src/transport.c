@@ -122,7 +122,7 @@ static gboolean udp_in(int fd, GIOCondition cond, gpointer data)
 {
     ImsTransport *tp = data;
     char buf[65536];
-    struct sockaddr_in from;
+    struct sockaddr_in from = { 0 };
     socklen_t fl = sizeof(from);
     ssize_t n;
     char peer[INET_ADDRSTRLEN];
@@ -141,7 +141,7 @@ static gboolean udp_in(int fd, GIOCondition cond, gpointer data)
 static gboolean listen_in(int fd, GIOCondition cond, gpointer data)
 {
     ImsTransport *tp = data;
-    struct sockaddr_in from;
+    struct sockaddr_in from = { 0 };
     socklen_t fl = sizeof(from);
     int c;
     char peer[INET_ADDRSTRLEN];

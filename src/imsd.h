@@ -188,6 +188,7 @@ const char *const *ims_reg_associated_uris(ImsReg *reg);
 const char *ims_reg_pcscf(ImsReg *reg);
 
 /* small helpers */
+void ims_random_bytes(void *buf, gsize len);
 char *ims_random_token(gsize bytes);
 void ims_log_redacted(const char *prefix, const char *text);
 void ims_redact_add(const char *secret);

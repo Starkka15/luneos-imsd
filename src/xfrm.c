@@ -39,14 +39,14 @@ static void nl_attr(NlMsg *m, unsigned short type, const void *data, gsize len)
     a->nla_len = (unsigned short)alen;
     if (len)
         memcpy((char *)a + NLA_HDRLEN, data, len);
-    m->nh->nlmsg_len = NLMSG_ALIGN(m->nh->nlmsg_len) + NLA_ALIGN(alen);
+    m->nh->nlmsg_len = (__u32)(NLMSG_ALIGN(m->nh->nlmsg_len) + NLA_ALIGN(alen));
 }
 
 static int nl_talk(struct nlmsghdr *nh, GError **error)
 {
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_XFRM);
     struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
-    char buf[NL_BUF];
+    char buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO * 2)));
     ssize_t n;
     int ret = -EIO;
 
@@ -120,7 +120,7 @@ static void lifetime_inf(struct xfrm_lifetime_cfg *l)
 static gboolean add_sa(ImsSaSet *set, const char *src, const char *dst,
                        guint32 spi, guint32 reqid, GError **error)
 {
-    char buf[NL_BUF];
+    char buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO * 2)));
     NlMsg m = { (struct nlmsghdr *)buf, sizeof(buf) };
     struct xfrm_usersa_info *sa;
     struct {
@@ -182,7 +182,7 @@ static gboolean add_sa(ImsSaSet *set, const char *src, const char *dst,
 
 static void del_sa(const char *dst, guint32 spi)
 {
-    char buf[NL_BUF];
+    char buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO * 2)));
     struct nlmsghdr *nh = (struct nlmsghdr *)buf;
     struct xfrm_usersa_id *id;
 
@@ -217,7 +217,7 @@ static gboolean policy(ImsSaSet *set, gboolean add, gboolean out,
                        guint16 dport, guint8 proto, guint32 reqid,
                        GError **error)
 {
-    char buf[NL_BUF];
+    char buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO * 2)));
     NlMsg m = { (struct nlmsghdr *)buf, sizeof(buf) };
 
     memset(buf, 0, sizeof(buf));

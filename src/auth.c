@@ -6,6 +6,9 @@
  */
 #include "imsd.h"
 
+#include <errno.h>
+#include <sys/random.h>
+
 #include <string.h>
 #include <stdlib.h>
 
@@ -170,12 +173,12 @@ char *ims_digest_response(const char *username, const char *realm,
     g_autofree char *ha1 = NULL, *ha2 = NULL, *a2 = NULL, *kd = NULL;
 
     /* RFC 3310: the password is RES as an octet string */
-    g_byte_array_append(a1, (const guint8 *)username, strlen(username));
+    g_byte_array_append(a1, (const guint8 *)username, (guint)strlen(username));
     g_byte_array_append(a1, (const guint8 *)":", 1);
-    g_byte_array_append(a1, (const guint8 *)realm, strlen(realm));
+    g_byte_array_append(a1, (const guint8 *)realm, (guint)strlen(realm));
     g_byte_array_append(a1, (const guint8 *)":", 1);
     if (password_len)
-        g_byte_array_append(a1, password, password_len);
+        g_byte_array_append(a1, password, (guint)password_len);
     ha1 = md5_hex(a1->data, a1->len);
     g_byte_array_free(a1, TRUE);
 
@@ -302,12 +305,34 @@ gboolean ims_sec_supported(const ImsSecMech *m)
 
 /* ------------------------------------------------------------ helpers */
 
+/* unpredictable bytes (cnonce, branch, tags, SPIs): the kernel CSPRNG,
+ * not GLib's Mersenne Twister */
+void ims_random_bytes(void *buf, gsize len)
+{
+    guint8 *p = buf;
+
+    while (len) {
+        ssize_t n = getrandom(p, len, 0);
+
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            g_error("getrandom: %s", g_strerror(errno));
+        }
+        p += n;
+        len -= (gsize)n;
+    }
+}
+
 char *ims_random_token(gsize bytes)
 {
+    guint8 *raw = g_malloc(bytes);
     GString *s = g_string_sized_new(bytes * 2);
 
+    ims_random_bytes(raw, bytes);
     for (gsize i = 0; i < bytes; i++)
-        g_string_append_printf(s, "%02x", g_random_int_range(0, 256));
+        g_string_append_printf(s, "%02x", raw[i]);
+    g_free(raw);
     return g_string_free(s, FALSE);
 }
 

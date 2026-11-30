@@ -534,7 +534,7 @@ static guint contact_expires(ImsReg *reg, osip_message_t *msg)
         osip_generic_param_t *p = NULL;
 
         if (!c->url || g_strcmp0(c->url->host, mine) ||
-            !c->url->port || (guint)atoi(c->url->port) != reg->port_us)
+            !c->url->port || strtoul(c->url->port, NULL, 10) != reg->port_us)
             continue;
         if (!osip_contact_param_get_byname(c, "expires", &p) && p && p->gvalue)
             return (guint)strtoul(p->gvalue, NULL, 10);
@@ -803,10 +803,11 @@ void ims_reg_start(ImsReg *reg, const ImsEnv *env)
         fail(reg, FALSE, "no sockets");
         return;
     }
-    reg->spi_uc = (guint32)g_random_int_range(0x1000, G_MAXINT32);
-    do
-        reg->spi_us = (guint32)g_random_int_range(0x1000, G_MAXINT32);
-    while (reg->spi_us == reg->spi_uc);
+    /* SPIs 256 and up (RFC 4303 reserves 1-255) */
+    do {
+        ims_random_bytes(&reg->spi_uc, sizeof(reg->spi_uc));
+        ims_random_bytes(&reg->spi_us, sizeof(reg->spi_us));
+    } while (reg->spi_uc < 256 || reg->spi_us < 256 || reg->spi_uc == reg->spi_us);
     {
         g_autofree char *tok = ims_random_token(12);
 
