@@ -5,6 +5,13 @@
  *
  *   media-loop [AMR-WB|AMR] [keys] [be]
  *
+ * With MEDIA_LOOP_SECS=n it prints the pipeline's own port, sends no keys
+ * and runs n seconds, for a second sender (gst-launch) to play voice into
+ * it; it then reports the sent voice's timing: RTP timestamp steps other
+ * than one 20 ms frame, and gaps between packets on the wall clock.
+ * MEDIA_LOOP_SAVE=file also writes the sent voice as an AMR(-WB) storage
+ * file (RFC 4867 section 5), for a decoder to measure what went out.
+ *
  * Needs PulseAudio's webcall/voipcall devices, as luneos-imsd does.
  *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
@@ -14,6 +21,7 @@
 
 #include <gio/gio.h>
 #include <gst/gst.h>
+#include <stdio.h>
 #include <string.h>
 
 typedef struct {
@@ -23,6 +31,11 @@ typedef struct {
     guint32 last_ts, first_voice_ts;
     gboolean have_voice;
     guint32 ssrc_voice, ssrc_dtmf;
+    guint32 ts_step;            /* one 20 ms frame */
+    guint bad_steps, late;      /* ts steps != ts_step; wall gaps > 40 ms */
+    gint64 last_wall, max_gap;
+    FILE *save;
+    gboolean wb;
 } Loop;
 
 static gboolean far_rx(GSocket *sock, GIOCondition cond, gpointer data)
@@ -41,7 +54,24 @@ static gboolean far_rx(GSocket *sock, GIOCondition cond, gpointer data)
         gsize hl = 12 + 4 * (b[0] & 0x0f);
 
         if (pt == l->voice_pt) {
+            gint64 now = g_get_monotonic_time();
+
+            if (l->have_voice) {
+                gint64 gap = now - l->last_wall;
+
+                if ((guint32)(ts - l->last_ts) != l->ts_step)
+                    l->bad_steps++;
+                if (gap > 40000)
+                    l->late++;
+                if (gap > l->max_gap)
+                    l->max_gap = gap;
+            }
+            l->last_wall = now;
             l->voice++;
+            /* octet-aligned, one frame: CMR, then the ToC and the frame,
+             * which is the storage format's frame as it is */
+            if (l->save && (gsize)n > hl + 2 && !(b[hl + 1] & 0x80))
+                fwrite(b + hl + 1, 1, (size_t)n - hl - 1, l->save);
             l->last_ts = ts;
             l->ssrc_voice = ssrc;
             if (!l->have_voice) {
@@ -104,6 +134,7 @@ int main(int argc, char **argv)
     const char *codec = argc > 1 ? argv[1] : "AMR-WB";
     Keys k = { .keys = argc > 2 ? argv[2] : "1234" };
     gboolean be = argc > 3 && !strcmp(argv[3], "be");
+    const char *secs = g_getenv("MEDIA_LOOP_SECS"), *save = g_getenv("MEDIA_LOOP_SAVE");
     Loop l = { 0 };
     GError *e = NULL;
     GInetAddress *lo;
@@ -129,6 +160,13 @@ int main(int argc, char **argv)
     remote.port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(sa));
     remote.codec = g_strdup(codec);
     remote.clock = !strcmp(codec, "AMR-WB") ? 16000 : 8000;
+    l.ts_step = remote.clock / 50;
+    l.wb = !strcmp(codec, "AMR-WB");
+    if (save && secs && !be) {
+        l.save = fopen(save, "wb");
+        if (l.save)
+            fputs(l.wb ? "#!AMR-WB\n" : "#!AMR\n", l.save);
+    }
     remote.pt = l.voice_pt = !strcmp(codec, "AMR-WB") ? 97 : 98;
     remote.dtmf_pt = l.dtmf_pt = !strcmp(codec, "AMR-WB") ? 100 : 101;
     remote.octet_align = !be;
@@ -144,6 +182,26 @@ int main(int argc, char **argv)
     src = g_socket_create_source(l.far, G_IO_IN, NULL);
     g_source_set_callback(src, G_SOURCE_FUNC(far_rx), &l, NULL);
     g_source_attach(src, NULL);
+    if (secs) {
+        guint n = (guint)g_ascii_strtoull(secs, NULL, 10);
+
+        g_print("pipeline port %u\n", ims_media_port(k.m));
+        g_timeout_add_seconds(n ? n : 10, quit_once, k.loop);
+        g_main_loop_run(k.loop);
+        g_print("voice packets %u, ts steps other than %u: %u, gaps over 40 ms: %u, longest %" G_GINT64_FORMAT " ms\n",
+                l.voice, l.ts_step, l.bad_steps, l.late, l.max_gap / 1000);
+        rc = (!l.voice || l.bad_steps || l.late) ? 2 : 0;
+        if (l.save)
+            fclose(l.save);
+        ims_media_free(k.m);
+        g_source_destroy(src);
+        g_source_unref(src);
+        g_main_loop_unref(k.loop);
+        g_object_unref(lo);
+        g_object_unref(l.far);
+        ims_sdp_media_clear(&remote);
+        return rc;
+    }
     /* a second of voice first, then each key 200 ms down and 200 ms up */
     g_timeout_add(1000, quit_once, k.loop);
     g_main_loop_run(k.loop);
