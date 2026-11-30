@@ -11,11 +11,13 @@
 #include "imsd.h"
 
 #include <glib-unix.h>
+#include <gst/gst.h>
 #include <signal.h>
 
 #define BUS_NAME "org.webosports.Ims"
 #define OBJ_PATH "/org/webosports/Ims"
 #define IFACE "org.webosports.Ims.Registration"
+#define CALLS_IFACE "org.webosports.Ims.Calls"
 #define ENV_POLL_S 5
 
 static const char introspection[] =
@@ -24,6 +26,20 @@ static const char introspection[] =
     "    <property name='State' type='s' access='read'/>"
     "    <property name='AssociatedUris' type='as' access='read'/>"
     "    <property name='Pcscf' type='s' access='read'/>"
+    "    <property name='Voice' type='b' access='read'/>"
+    "  </interface>"
+    "  <interface name='" CALLS_IFACE "'>"
+    "    <method name='Dial'><arg name='number' type='s' direction='in'/>"
+    "      <arg name='id' type='u' direction='out'/></method>"
+    "    <method name='Answer'><arg name='id' type='u' direction='in'/></method>"
+    "    <method name='Hangup'><arg name='id' type='u' direction='in'/>"
+    "      <arg name='how' type='s' direction='in'/></method>"
+    "    <method name='SendTones'><arg name='tones' type='s' direction='in'/></method>"
+    "    <method name='GetCalls'><arg name='calls' type='a(usbss)' direction='out'/></method>"
+    "    <signal name='CallsChanged'><arg name='calls' type='a(usbss)'/></signal>"
+    "    <signal name='Disconnected'><arg name='id' type='u'/>"
+    "      <arg name='reason' type='s'/></signal>"
+    "    <signal name='Ring'/>"
     "  </interface>"
     "</node>";
 
@@ -31,6 +47,8 @@ typedef struct {
     GMainLoop *loop;
     GDBusConnection *bus;
     ImsReg *reg;
+    ImsCalls *calls;
+    guint calls_obj;
     char *env_path;
     ImsEnv *env;
     guint reg_obj;
@@ -47,6 +65,8 @@ static GVariant *prop_value(Imsd *d, const char *name)
 
         return g_variant_new_strv(u ? u : none, -1);
     }
+    if (!g_strcmp0(name, "Voice"))
+        return g_variant_new_boolean(ims_reg_voice(d->reg));
     if (!g_strcmp0(name, "Pcscf")) {
         const char *p = ims_reg_pcscf(d->reg);
 
@@ -70,18 +90,105 @@ static GVariant *get_property(GDBusConnection *c, const char *sender,
 
 static const GDBusInterfaceVTable vtable = { NULL, get_property, NULL, { 0 } };
 
+static void calls_method(GDBusConnection *c, const char *sender, const char *path,
+                         const char *iface, const char *method, GVariant *params,
+                         GDBusMethodInvocation *inv, gpointer data)
+{
+    Imsd *d = data;
+    GError *e = NULL;
+
+    (void)c; (void)sender; (void)path; (void)iface;
+    if (!g_strcmp0(method, "Dial")) {
+        const char *number;
+        guint id;
+
+        g_variant_get(params, "(&s)", &number);
+        id = ims_calls_dial(d->calls, number, &e);
+        if (id)
+            g_dbus_method_invocation_return_value(inv, g_variant_new("(u)", id));
+        else
+            g_dbus_method_invocation_take_error(inv, e);
+    } else if (!g_strcmp0(method, "Answer")) {
+        guint id;
+
+        g_variant_get(params, "(u)", &id);
+        if (ims_calls_answer(d->calls, id, &e))
+            g_dbus_method_invocation_return_value(inv, NULL);
+        else
+            g_dbus_method_invocation_take_error(inv, e);
+    } else if (!g_strcmp0(method, "Hangup")) {
+        guint id;
+        const char *how;
+
+        g_variant_get(params, "(u&s)", &id, &how);
+        if (ims_calls_hangup(d->calls, id, !g_strcmp0(how, "busy") ? IMS_CALL_HANGUP_BUSY :
+                             !g_strcmp0(how, "decline") ? IMS_CALL_HANGUP_DECLINE :
+                             IMS_CALL_HANGUP_TERMINATE, &e))
+            g_dbus_method_invocation_return_value(inv, NULL);
+        else
+            g_dbus_method_invocation_take_error(inv, e);
+    } else if (!g_strcmp0(method, "SendTones")) {
+        const char *tones;
+
+        g_variant_get(params, "(&s)", &tones);
+        if (ims_calls_send_tones(d->calls, tones, &e))
+            g_dbus_method_invocation_return_value(inv, NULL);
+        else
+            g_dbus_method_invocation_take_error(inv, e);
+    } else if (!g_strcmp0(method, "GetCalls")) {
+        g_dbus_method_invocation_return_value(inv,
+            g_variant_new("(@a(usbss))", ims_calls_list(d->calls)));
+    } else {
+        g_dbus_method_invocation_return_error(inv, G_DBUS_ERROR,
+                                              G_DBUS_ERROR_UNKNOWN_METHOD, "%s", method);
+    }
+}
+
+static const GDBusInterfaceVTable calls_vtable = { calls_method, NULL, NULL, { 0 } };
+
+static void emit_calls(Imsd *d, const char *signal, GVariant *args)
+{
+    if (d->bus && d->calls_obj)
+        g_dbus_connection_emit_signal(d->bus, NULL, OBJ_PATH, CALLS_IFACE, signal,
+                                      args, NULL);
+    else if (args)
+        g_variant_unref(g_variant_ref_sink(args));
+}
+
+static void calls_changed(ImsCalls *calls, gpointer data)
+{
+    emit_calls(data, "CallsChanged", g_variant_new("(@a(usbss))", ims_calls_list(calls)));
+}
+
+static void call_disconnected(ImsCalls *calls, guint id, ImsCallEnd why, gpointer data)
+{
+    (void)calls;
+    emit_calls(data, "Disconnected", g_variant_new("(us)", id,
+               why == IMS_CALL_END_LOCAL ? "local" :
+               why == IMS_CALL_END_REMOTE ? "remote" : "error"));
+}
+
+static void call_ring(ImsCalls *calls, gpointer data)
+{
+    (void)calls;
+    emit_calls(data, "Ring", NULL);
+}
+
 static void state_changed(ImsReg *reg, ImsRegState state, gpointer data)
 {
     Imsd *d = data;
     GVariantBuilder b;
 
-    (void)reg; (void)state;
+    (void)reg;
+    if (state != IMS_REG_REGISTERED && d->calls)
+        ims_calls_drop_all(d->calls);
     if (!d->bus || !d->reg_obj)
         return;
     g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&b, "{sv}", "State", prop_value(d, "State"));
     g_variant_builder_add(&b, "{sv}", "AssociatedUris", prop_value(d, "AssociatedUris"));
     g_variant_builder_add(&b, "{sv}", "Pcscf", prop_value(d, "Pcscf"));
+    g_variant_builder_add(&b, "{sv}", "Voice", prop_value(d, "Voice"));
     g_dbus_connection_emit_signal(d->bus, NULL, OBJ_PATH,
                                   "org.freedesktop.DBus.Properties",
                                   "PropertiesChanged",
@@ -156,6 +263,7 @@ int main(int argc, char **argv)
 {
     Imsd d = { 0 };
     g_autofree char *modem = NULL;
+    gboolean voice = FALSE;
     GError *error = NULL;
     GDBusNodeInfo *info;
     GOptionContext *ctx;
@@ -164,6 +272,8 @@ int main(int argc, char **argv)
           "oFono modem path (default: the first online modem)", "PATH" },
         { "env", 'e', 0, G_OPTION_ARG_FILENAME, &d.env_path,
           "tunnel description from luneos-vowifi", "FILE" },
+        { "voice", 0, 0, G_OPTION_ARG_NONE, &voice,
+          "register for voice (MMTel) and handle calls", NULL },
         { NULL, 0, 0, 0, NULL, NULL, NULL }
     };
     guint owner;
@@ -179,6 +289,7 @@ int main(int argc, char **argv)
         d.env_path = g_strdup("/run/luneos-vowifi/ims.env");
 
     signal(SIGPIPE, SIG_IGN);
+    gst_init(NULL, NULL);
     d.loop = g_main_loop_new(NULL, FALSE);
     d.bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
     if (!d.bus) {
@@ -186,13 +297,23 @@ int main(int argc, char **argv)
         return 1;
     }
     d.reg = ims_reg_new(d.bus, modem, state_changed, &d);
+    ims_reg_set_voice(d.reg, voice);
+    if (voice) {
+        ims_audiod_init(NULL);
+        d.calls = ims_calls_new(d.reg, calls_changed, call_disconnected, call_ring, &d);
+    }
 
     info = g_dbus_node_info_new_for_xml(introspection, NULL);
     d.reg_obj = g_dbus_connection_register_object(d.bus, OBJ_PATH,
                                                   info->interfaces[0], &vtable,
                                                   &d, NULL, &error);
+    if (d.reg_obj && d.calls)
+        d.calls_obj = g_dbus_connection_register_object(d.bus, OBJ_PATH,
+                                                        info->interfaces[1],
+                                                        &calls_vtable, &d, NULL,
+                                                        &error);
     g_dbus_node_info_unref(info);
-    if (!d.reg_obj) {
+    if (!d.reg_obj || (d.calls && !d.calls_obj)) {
         g_printerr("register object: %s\n", error->message);
         return 1;
     }
@@ -208,7 +329,10 @@ int main(int argc, char **argv)
     g_main_loop_run(d.loop);
 
     g_bus_unown_name(owner);
+    if (d.calls_obj)
+        g_dbus_connection_unregister_object(d.bus, d.calls_obj);
     g_dbus_connection_unregister_object(d.bus, d.reg_obj);
+    ims_calls_free(d.calls);
     ims_reg_free(d.reg);
     ims_env_free(d.env);
     g_object_unref(d.bus);

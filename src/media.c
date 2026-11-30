@@ -1,0 +1,213 @@
+/*
+ * Call media: AMR-WB or AMR over RTP, through GStreamer
+ *
+ * One UDP socket on the tunnel's inner address carries both directions
+ * (symmetric RTP). Audio goes to and comes from the PulseAudio call
+ * devices the messenger calls use (voipcall/webcall); audiod routes those
+ * to the earpiece, speaker or headset.
+ *
+ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "imsd.h"
+
+#include <gst/gst.h>
+#include <string.h>
+
+#define PLAYBACK_DEVICE "voipcall"
+#define CAPTURE_DEVICE "webcall"
+#define RTP_PORT_MIN 30000
+#define RTP_PORT_MAX 39998
+
+struct _ImsMedia {
+    char *vip;
+    GSocket *sock;
+    guint16 port;
+    GstElement *pipe;
+    guint bus_watch;
+    int dtmf_pt;
+    gboolean dtmf_on;
+};
+
+ImsMedia *ims_media_new(const char *vip, GError **error)
+{
+    ImsMedia *m = g_new0(ImsMedia, 1);
+    GInetAddress *ia = g_inet_address_new_from_string(vip);
+
+    if (!ia) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "bad address %s", vip);
+        g_free(m);
+        return NULL;
+    }
+    m->vip = g_strdup(vip);
+    m->dtmf_pt = -1;
+    m->sock = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM,
+                           G_SOCKET_PROTOCOL_UDP, error);
+    for (int tries = 0; m->sock && tries < 16 && !m->port; tries++) {
+        guint16 port = (guint16)(g_random_int_range(RTP_PORT_MIN / 2, RTP_PORT_MAX / 2) * 2);
+        GSocketAddress *sa = g_inet_socket_address_new(ia, port);
+
+        g_clear_error(error);
+        if (g_socket_bind(m->sock, sa, FALSE, error))
+            m->port = port;
+        g_object_unref(sa);
+    }
+    g_object_unref(ia);
+    if (!m->port) {
+        ims_media_free(m);
+        return NULL;
+    }
+    return m;
+}
+
+guint16 ims_media_port(ImsMedia *m)
+{
+    return m->port;
+}
+
+static gboolean bus_cb(GstBus *bus, GstMessage *msg, gpointer data)
+{
+    (void)bus; (void)data;
+    if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
+        GError *e = NULL;
+        g_autofree char *dbg = NULL;
+
+        gst_message_parse_error(msg, &e, &dbg);
+        g_warning("media: %s (%s)", e->message, dbg ? dbg : "");
+        g_error_free(e);
+    } else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_WARNING) {
+        GError *e = NULL;
+
+        gst_message_parse_warning(msg, &e, NULL);
+        g_message("media: %s", e->message);
+        g_error_free(e);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
+{
+    gboolean wb = !g_strcmp0(remote->codec, "AMR-WB");
+    g_autofree char *desc = NULL, *dtmf = NULL;
+    GstElement *rx, *tx;
+
+    if (m->pipe)
+        ims_media_stop(m);
+    /* everything that goes into the pipeline text is checked first: the
+     * address is set as a property, not parsed */
+    {
+        GInetAddress *ia = remote->addr ? g_inet_address_new_from_string(remote->addr) : NULL;
+        gboolean v4 = ia && g_inet_address_get_family(ia) == G_SOCKET_FAMILY_IPV4;
+
+        if (ia)
+            g_object_unref(ia);
+        if (!v4 || !remote->port || remote->pt < 0 || remote->pt > 127 ||
+            remote->dtmf_pt > 127 || (remote->clock != 8000 && remote->clock != 16000) ||
+            (!wb && g_strcmp0(remote->codec, "AMR"))) {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                        "unusable remote media description");
+            return FALSE;
+        }
+    }
+    if (remote->dtmf_pt >= 0)
+        dtmf = g_strdup_printf(" rtpdtmfsrc name=dtmf clock-rate=%u pt=%d ! mux.",
+                               remote->clock, remote->dtmf_pt);
+    /* transmit: mic -> AMR -> RTP (+ DTMF events) -> udp
+     * receive: udp -> jitter buffer -> only the voice payload -> speaker */
+    desc = g_strdup_printf(
+        "pulsesrc device=" CAPTURE_DEVICE " ! audioconvert ! audioresample ! "
+        "audio/x-raw,format=S16LE,rate=%u,channels=1 ! %s ! "
+        "rtpamrpay pt=%d ! rtpdtmfmux name=mux ! "
+        "udpsink name=tx sync=false async=false%s "
+        "udpsrc name=rx caps=\"application/x-rtp,media=audio,clock-rate=%u,"
+        "encoding-name=%s,octet-align=(string)1,payload=%d\" ! "
+        "rtpjitterbuffer latency=80 drop-on-latency=true ! rtpptdemux name=demux "
+        "demux.src_%d ! rtpamrdepay ! %s ! audioconvert ! audioresample ! "
+        "pulsesink device=" PLAYBACK_DEVICE " sync=false",
+        remote->clock, wb ? "voamrwbenc" : "amrnbenc", remote->pt,
+        dtmf ? dtmf : "",
+        remote->clock, remote->codec, remote->pt,
+        remote->pt, wb ? "amrwbdec" : "amrnbdec");
+    m->pipe = gst_parse_launch(desc, error);
+    if (!m->pipe)
+        return FALSE;
+    rx = gst_bin_get_by_name(GST_BIN(m->pipe), "rx");
+    tx = gst_bin_get_by_name(GST_BIN(m->pipe), "tx");
+    g_object_set(rx, "socket", m->sock, "close-socket", FALSE, NULL);
+    g_object_set(tx, "socket", m->sock, "close-socket", FALSE,
+                 "host", remote->addr, "port", (int)remote->port, NULL);
+    gst_object_unref(rx);
+    gst_object_unref(tx);
+    m->dtmf_pt = remote->dtmf_pt;
+    {
+        GstBus *bus = gst_element_get_bus(m->pipe);
+
+        m->bus_watch = gst_bus_add_watch(bus, bus_cb, m);
+        gst_object_unref(bus);
+    }
+    if (gst_element_set_state(m->pipe, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "media pipeline did not start");
+        ims_media_stop(m);
+        return FALSE;
+    }
+    g_message("media: %s pt %d to %s:%u from %s:%u", remote->codec, remote->pt,
+              remote->addr, remote->port, m->vip, m->port);
+    return TRUE;
+}
+
+/* RFC 4733 event for one key, start or stop */
+gboolean ims_media_dtmf(ImsMedia *m, char key, gboolean start)
+{
+    static const char keys[] = "0123456789*#ABCD";
+    const char *k = strchr(keys, g_ascii_toupper(key));
+    GstElement *src;
+    GstStructure *s;
+    gboolean ok;
+
+    if (!m->pipe || m->dtmf_pt < 0 || (start && (!k || !key)))
+        return FALSE;
+    if (!start && !m->dtmf_on)
+        return TRUE;
+    src = gst_bin_get_by_name(GST_BIN(m->pipe), "dtmf");
+    if (!src)
+        return FALSE;
+    if (start)
+        s = gst_structure_new("dtmf-event", "type", G_TYPE_INT, 1,
+                              "number", G_TYPE_INT, (int)(k - keys),
+                              "volume", G_TYPE_INT, 10,
+                              "start", G_TYPE_BOOLEAN, TRUE, NULL);
+    else
+        s = gst_structure_new("dtmf-event", "type", G_TYPE_INT, 1,
+                              "start", G_TYPE_BOOLEAN, FALSE, NULL);
+    ok = gst_element_send_event(src, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM, s));
+    gst_object_unref(src);
+    if (ok)
+        m->dtmf_on = start;
+    return ok;
+}
+
+void ims_media_stop(ImsMedia *m)
+{
+    if (!m->pipe)
+        return;
+    gst_element_set_state(m->pipe, GST_STATE_NULL);
+    if (m->bus_watch)
+        g_source_remove(m->bus_watch);
+    m->bus_watch = 0;
+    gst_object_unref(m->pipe);
+    m->pipe = NULL;
+    m->dtmf_on = FALSE;
+}
+
+void ims_media_free(ImsMedia *m)
+{
+    if (!m)
+        return;
+    ims_media_stop(m);
+    if (m->sock) {
+        g_socket_close(m->sock, NULL);
+        g_object_unref(m->sock);
+    }
+    g_free(m->vip);
+    g_free(m);
+}

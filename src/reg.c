@@ -78,7 +78,13 @@ struct _ImsReg {
 
     GCallback stop_done;
     gpointer stop_data;
+
+    gboolean voice;                   /* advertise MMTel: calls come here */
+    ImsRegSipFunc sip_cb;             /* everything that is not REGISTER */
+    gpointer sip_data;
 };
+
+#define MMTEL_ICSI "urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"
 
 static void send_register(ImsReg *reg, Step step);
 
@@ -248,8 +254,10 @@ static char *build_register(ImsReg *reg, const char *transport,
                            reg->sim->imsi, reg->env->vip, reg->port_us, expires);
     if (reg->instance)
         g_string_append_printf(m, ";+sip.instance=\"<%s>\"", reg->instance);
-    /* No +g.3gpp.icsi-ref mmtel / +g.3gpp.smsip yet: until calls and SMS are
-     * handled here the network must keep routing them to the CS side. */
+    /* MMTel only with voice on: without it the network keeps calls on the
+     * CS side. No +g.3gpp.smsip: SMS is not handled here. */
+    if (reg->voice)
+        g_string_append(m, ";+g.3gpp.icsi-ref=\"" MMTEL_ICSI "\";audio");
     g_string_append(m, "\r\n");
     g_string_append_printf(m, "Expires: %u\r\n", expires);
     g_string_append_printf(m, "Authorization: %s\r\n", authorization);
@@ -711,9 +719,12 @@ static void on_recv(ImsTransport *tp, const char *data, gsize len,
         osip_message_free(msg);
         return;
     }
-    if (MSG_IS_RESPONSE(msg))
+    if (MSG_IS_RESPONSE(msg) && msg->cseq &&
+        !g_strcmp0(msg->cseq->method, "REGISTER"))
         handle_response(reg, msg);
-    else
+    else if (reg->sip_cb && reg->state == IMS_REG_REGISTERED)
+        reg->sip_cb(reg, msg, kind, peer, pport, lport, reg->sip_data);
+    else if (MSG_IS_REQUEST(msg))
         handle_request(reg, msg, kind, peer, pport, lport);
     osip_message_free(msg);
 }
@@ -851,4 +862,96 @@ const char *const *ims_reg_associated_uris(ImsReg *reg)
 const char *ims_reg_pcscf(ImsReg *reg)
 {
     return reg->env && reg->state == IMS_REG_REGISTERED ? pcscf(reg) : NULL;
+}
+
+/* ------------------------------------------------- for the call module */
+
+void ims_reg_set_voice(ImsReg *reg, gboolean voice)
+{
+    reg->voice = voice;
+}
+
+gboolean ims_reg_voice(ImsReg *reg)
+{
+    return reg->voice;
+}
+
+void ims_reg_set_sip_handler(ImsReg *reg, ImsRegSipFunc cb, gpointer data)
+{
+    reg->sip_cb = cb;
+    reg->sip_data = data;
+}
+
+gboolean ims_reg_send(ImsReg *reg, const char *msg, GError **error)
+{
+    if (reg->state != IMS_REG_REGISTERED || !reg->sa || !reg->tp) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED, "not registered");
+        return FALSE;
+    }
+    ims_log_redacted(">> ", msg);
+    return ims_transport_send_tcp(reg->tp, pcscf(reg), reg->chosen.port_s, msg,
+                                  strlen(msg), error);
+}
+
+gboolean ims_reg_reply(ImsReg *reg, ImsTpKind kind, const char *peer,
+                       guint16 pport, guint16 lport, const char *msg,
+                       GError **error)
+{
+    if (!reg->tp) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED, "no transport");
+        return FALSE;
+    }
+    ims_log_redacted(">> ", msg);
+    return ims_transport_reply(reg->tp, kind, peer, pport, lport, msg,
+                               strlen(msg), error);
+}
+
+const char *ims_reg_vip(ImsReg *reg)
+{
+    return reg->env ? reg->env->vip : NULL;
+}
+
+guint16 ims_reg_port_us(ImsReg *reg)
+{
+    return reg->port_us;
+}
+
+const char *ims_reg_domain(ImsReg *reg)
+{
+    return reg->domain;
+}
+
+/* The Contact we registered, with the MMTel tag a call's Contact carries */
+char *ims_reg_contact(ImsReg *reg)
+{
+    GString *c = g_string_new(NULL);
+
+    g_string_append_printf(c, "<sip:%s@%s:%u>", reg->sim->imsi, reg->env->vip,
+                           reg->port_us);
+    if (reg->instance)
+        g_string_append_printf(c, ";+sip.instance=\"<%s>\"", reg->instance);
+    g_string_append(c, ";+g.3gpp.icsi-ref=\"" MMTEL_ICSI "\";audio");
+    return g_string_free(c, FALSE);
+}
+
+/* The public identity to call from: the first SIP URI the network
+ * associated with us, else the temporary one */
+const char *ims_reg_public_uri(ImsReg *reg)
+{
+    for (char **u = reg->assoc; u && *u; u++)
+        if (g_str_has_prefix(*u, "sip:"))
+            return *u;
+    return reg->impu;
+}
+
+/* Route for a new dialog: our P-CSCF's protected port, then the
+ * Service-Route (TS 24.229 5.1.2A.1.1) */
+char *ims_reg_route(ImsReg *reg)
+{
+    g_autofree char *first = g_strdup_printf("<sip:%s:%u;transport=tcp;lr>",
+                                             pcscf(reg), reg->chosen.port_s);
+
+    if (reg->service_route)
+        return g_strdup_printf("%s, %s", first, reg->service_route);
+    return g_steal_pointer(&first);
 }

@@ -1,0 +1,12 @@
+{
+    "exeName": "/usr/sbin/luneos-imsd",
+    "type": "privileged",
+    "trustLevel": "oem",
+    "allowedNames": ["org.webosports.ims"],
+    "permissions": [
+        {
+            "service": "org.webosports.ims",
+            "outbound": ["com.palm.audio"]
+        }
+    ]
+}

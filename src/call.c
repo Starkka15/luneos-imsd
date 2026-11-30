@@ -1,0 +1,1056 @@
+/*
+ * IMS voice calls (TS 24.229 5.1.3/5.1.4, RFC 3261/3262/3311)
+ *
+ * Mobile originated: INVITE with an SDP offer through the P-CSCF; PRACK
+ * for reliable provisional responses; early media from a 183 with SDP;
+ * ACK and media on 2xx. Mobile terminated: 100, 180 (reliable when the
+ * network requires it), 200 with the SDP answer once answered. BYE,
+ * CANCEL, UPDATE and re-INVITE inside the dialog. DTMF as RFC 4733
+ * telephone-events.
+ *
+ * Preconditions (RFC 3312) are not supported: we do not list them and
+ * refuse an INVITE that requires them.
+ *
+ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "imsd.h"
+
+#include <osipparser2/osip_parser.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MMTEL_ICSI "urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"
+#define MMTEL_SERVICE "urn:urn-7:3gpp-service.ims.icsi.mmtel"
+#define ALLOW "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, NOTIFY, OPTIONS, INFO"
+#define PANI "IEEE-802.11"
+#define DTMF_TONE_MS 120
+#define DTMF_GAP_MS 80
+
+typedef struct {
+    ImsCalls *calls;
+    guint id;
+    ImsCallState state;
+    gboolean incoming;
+    char *number;
+    char *name;
+
+    char *call_id;
+    char *from_hdr;                  /* our side, with our tag */
+    char *to_hdr;                    /* their side; tag once known */
+    char *remote_target;
+    char *route;                     /* the route set as one header value */
+    char *request_uri;               /* MO: the INVITE's */
+    char *invite_branch;
+    guint32 local_cseq;
+    guint32 invite_cseq;
+    gboolean confirmed;
+    gboolean cancelled;              /* MO: CANCEL sent */
+    guint32 prack_rseq;              /* MO: last RSeq PRACKed */
+
+    /* MT: the INVITE, for its responses */
+    osip_message_t *invite;
+    ImsTpKind kind;
+    char *peer;
+    guint16 peer_port, local_port;
+    guint32 rseq;
+    gboolean reliable_18x;
+
+    ImsMedia *media;
+    ImsSdpMedia remote;
+    gboolean media_on;
+    guint64 sdp_id;
+    guint sdp_ver;
+} Call;
+
+struct _ImsCalls {
+    ImsReg *reg;
+    GList *calls;
+    ImsCallsFunc changed;
+    ImsCallsDisconnectFunc disconnected;
+    ImsCallsFunc ring;
+    gpointer user_data;
+    char *audiod_last;
+    GString *dtmf_queue;
+    guint dtmf_timer;
+    gboolean dtmf_down;
+};
+
+/* ----------------------------------------------------------- helpers */
+
+static char *hdr(osip_message_t *msg, const char *name, int idx)
+{
+    osip_header_t *h = NULL;
+    int pos = 0;
+
+    for (int n = 0; ; n++) {
+        pos = osip_message_header_get_byname(msg, name, pos, &h);
+        if (pos < 0 || !h)
+            return NULL;
+        if (n == idx)
+            return h->hvalue ? g_strdup(h->hvalue) : NULL;
+        pos++;
+    }
+}
+
+/* whether a comma-separated option header (Require, Supported) lists tag */
+static gboolean has_option(osip_message_t *msg, const char *name, const char *alt,
+                           const char *tag)
+{
+    for (int pass = 0; pass < 2; pass++) {
+        const char *n = pass ? alt : name;
+        char *v;
+
+        if (!n)
+            continue;
+        for (int i = 0; (v = hdr(msg, n, i)); i++) {
+            g_auto(GStrv) parts = g_strsplit(v, ",", -1);
+            gboolean found = FALSE;
+
+            for (char **p = parts; *p && !found; p++)
+                found = !g_ascii_strcasecmp(g_strstrip(*p), tag);
+            g_free(v);
+            if (found)
+                return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static char *body_of(osip_message_t *msg)
+{
+    osip_body_t *b = NULL;
+
+    if (osip_message_get_body(msg, 0, &b) != 0 || !b || !b->body)
+        return NULL;
+    return g_strndup(b->body, b->length);
+}
+
+static gboolean has_sdp(osip_message_t *msg)
+{
+    osip_content_type_t *ct = msg->content_type;
+
+    return ct && ct->type && ct->subtype && !g_ascii_strcasecmp(ct->type, "application") &&
+           !g_ascii_strcasecmp(ct->subtype, "sdp");
+}
+
+static char *to_str_from(osip_from_t *f)
+{
+    char *s = NULL, *r;
+
+    if (!f || osip_from_to_str(f, &s) != 0)
+        return NULL;
+    r = g_strdup(s);
+    osip_free(s);
+    return r;
+}
+
+static char *contact_uri(osip_message_t *msg)
+{
+    osip_contact_t *c = NULL;
+    char *s = NULL, *r;
+
+    if (osip_message_get_contact(msg, 0, &c) != 0 || !c || !c->url ||
+        osip_uri_to_str(c->url, &s) != 0)
+        return NULL;
+    r = g_strdup(s);
+    osip_free(s);
+    return r;
+}
+
+/* Record-Route as a Route value: in order (UAS) or reversed (UAC) */
+static char *route_set(osip_message_t *msg, gboolean reverse)
+{
+    GPtrArray *a = g_ptr_array_new_with_free_func(g_free);
+    osip_record_route_t *rr = NULL;
+    GString *s = g_string_new(NULL);
+
+    for (int i = 0; !osip_message_get_record_route(msg, i, &rr) && rr; i++) {
+        char *v = NULL;
+
+        if (osip_record_route_to_str(rr, &v) == 0) {
+            g_ptr_array_add(a, g_strdup(v));
+            osip_free(v);
+        }
+    }
+    for (guint i = 0; i < a->len; i++) {
+        guint j = reverse ? a->len - 1 - i : i;
+
+        if (s->len)
+            g_string_append(s, ", ");
+        g_string_append(s, g_ptr_array_index(a, j));
+    }
+    g_ptr_array_free(a, TRUE);
+    return g_string_free(s, s->len == 0);
+}
+
+/* the number to show: from P-Asserted-Identity (its tel: entry when there
+ * are several), else From */
+static void caller_id(osip_message_t *msg, char **number, char **name)
+{
+    g_autofree char *pick = NULL;
+    osip_from_t *f = NULL;
+    osip_from_t *src = msg->from;
+
+    for (int i = 0; ; i++) {
+        g_autofree char *v = hdr(msg, "p-asserted-identity", i);
+        g_auto(GStrv) parts = NULL;
+
+        if (!v)
+            break;
+        parts = g_strsplit(v, ",", -1);
+        for (char **p = parts; *p; p++) {
+            char *e = g_strstrip(*p);
+
+            if (!pick || (strstr(e, "tel:") && !strstr(pick, "tel:"))) {
+                g_free(pick);
+                pick = g_strdup(e);
+            }
+        }
+    }
+    if (pick && osip_from_init(&f) == 0 && osip_from_parse(f, pick) == 0)
+        src = f;
+    if (src && src->url) {
+        const char *user = src->url->username;
+
+        /* libosip2 keeps a URI it does not know (tel:) whole in string */
+        if (!user && src->url->string) {
+            const char *colon = strchr(src->url->string, ':');
+
+            user = colon ? colon + 1 : src->url->string;
+        }
+        if (user) {
+            const char *semi = strchr(user, ';');
+
+            *number = semi ? g_strndup(user, semi - user) : g_strdup(user);
+        }
+        if (src->displayname) {
+            char *d = g_strdup(src->displayname);
+
+            g_strdelimit(d, "\"", ' ');
+            *name = g_strdup(g_strstrip(d));
+            g_free(d);
+        }
+    }
+    if (f)
+        osip_from_free(f);
+    if (!*number)
+        *number = g_strdup("");
+}
+
+static Call *find(ImsCalls *calls, const char *call_id)
+{
+    for (GList *l = calls->calls; l; l = l->next) {
+        Call *c = l->data;
+
+        if (!g_strcmp0(c->call_id, call_id))
+            return c;
+    }
+    return NULL;
+}
+
+static Call *find_id(ImsCalls *calls, guint id)
+{
+    for (GList *l = calls->calls; l; l = l->next) {
+        Call *c = l->data;
+
+        if (c->id == id)
+            return c;
+    }
+    return NULL;
+}
+
+static guint free_id(ImsCalls *calls)
+{
+    for (guint id = 1; ; id++)
+        if (!find_id(calls, id))
+            return id;
+}
+
+/* ------------------------------------------------------------ state */
+
+static void report_audiod(ImsCalls *calls)
+{
+    GString *s = g_string_new("[");
+
+    for (GList *l = calls->calls; l; l = l->next) {
+        Call *c = l->data;
+
+        if (c->state != IMS_CALL_ACTIVE && c->state != IMS_CALL_HELD)
+            continue;
+        if (s->len > 1)
+            g_string_append_c(s, ',');
+        g_string_append_printf(s, "{\"state\":\"%s\",\"calls\":[{\"id\":\"ims-%u\","
+                                  "\"transport\":\"com.palm.ims\",\"hostMedia\":true}]}",
+                               c->state == IMS_CALL_HELD ? "onHold" : "active", c->id);
+    }
+    g_string_append_c(s, ']');
+    if (g_strcmp0(s->str, calls->audiod_last)) {
+        g_free(calls->audiod_last);
+        calls->audiod_last = g_strdup(s->str);
+        ims_audiod_report(s->str);
+    }
+    g_string_free(s, TRUE);
+}
+
+static void changed(ImsCalls *calls)
+{
+    report_audiod(calls);
+    if (calls->changed)
+        calls->changed(calls, calls->user_data);
+}
+
+static void set_state(Call *c, ImsCallState s)
+{
+    if (c->state == s)
+        return;
+    g_message("call %u: %s -> %s", c->id, ims_call_state_name(c->state),
+              ims_call_state_name(s));
+    c->state = s;
+    changed(c->calls);
+}
+
+static void call_free(Call *c)
+{
+    ims_media_free(c->media);
+    ims_sdp_media_clear(&c->remote);
+    if (c->invite)
+        osip_message_free(c->invite);
+    g_free(c->number);
+    g_free(c->name);
+    g_free(c->call_id);
+    g_free(c->from_hdr);
+    g_free(c->to_hdr);
+    g_free(c->remote_target);
+    g_free(c->route);
+    g_free(c->request_uri);
+    g_free(c->invite_branch);
+    g_free(c->peer);
+    g_free(c);
+}
+
+static void end_call(Call *c, ImsCallEnd why)
+{
+    ImsCalls *calls = c->calls;
+    guint id = c->id;
+
+    g_message("call %u ended (%s)", id, why == IMS_CALL_END_LOCAL ? "local" :
+              why == IMS_CALL_END_REMOTE ? "remote" : "error");
+    calls->calls = g_list_remove(calls->calls, c);
+    call_free(c);
+    changed(calls);
+    if (calls->disconnected)
+        calls->disconnected(calls, id, why, calls->user_data);
+}
+
+static void start_media(Call *c)
+{
+    GError *e = NULL;
+
+    if (!c->remote.codec)
+        return;
+    if (!ims_media_start(c->media, &c->remote, &e)) {
+        g_warning("call %u: media: %s", c->id, e->message);
+        g_error_free(e);
+        return;
+    }
+    c->media_on = TRUE;
+}
+
+static gboolean take_sdp(Call *c, osip_message_t *msg)
+{
+    g_autofree char *sdp = NULL;
+    GError *e = NULL;
+    ImsSdpMedia m;
+
+    if (!has_sdp(msg) || !(sdp = body_of(msg)))
+        return FALSE;
+    if (!ims_sdp_parse(sdp, &m, &e)) {
+        g_warning("call %u: SDP: %s", c->id, e->message);
+        g_error_free(e);
+        return FALSE;
+    }
+    ims_sdp_media_clear(&c->remote);
+    c->remote = m;
+    return TRUE;
+}
+
+/* ---------------------------------------------------------- requests */
+
+static char *build_request(Call *c, const char *method, const char *ruri,
+                           guint32 cseq, const char *branch, const char *route,
+                           const char *extra, const char *sdp)
+{
+    ImsReg *reg = c->calls->reg;
+    GString *m = g_string_new(NULL);
+    g_autofree char *b = branch ? NULL : ims_random_token(8);
+
+    g_string_append_printf(m, "%s %s SIP/2.0\r\n", method, ruri);
+    g_string_append_printf(m, "Via: SIP/2.0/TCP %s:%u;branch=z9hG4bK%s;rport\r\n",
+                           ims_reg_vip(reg), ims_reg_port_us(reg), branch ? branch : b);
+    g_string_append(m, "Max-Forwards: 70\r\n");
+    if (route)
+        g_string_append_printf(m, "Route: %s\r\n", route);
+    g_string_append_printf(m, "From: %s\r\nTo: %s\r\nCall-ID: %s\r\nCSeq: %u %s\r\n",
+                           c->from_hdr, c->to_hdr, c->call_id, cseq, method);
+    if (!strcmp(method, "INVITE") || !strcmp(method, "UPDATE")) {
+        g_autofree char *contact = ims_reg_contact(reg);
+
+        g_string_append_printf(m, "Contact: %s\r\n", contact);
+    }
+    if (strcmp(method, "ACK") && strcmp(method, "CANCEL"))
+        g_string_append(m, "P-Access-Network-Info: " PANI "\r\n");
+    if (extra)
+        g_string_append(m, extra);
+    g_string_append(m, "User-Agent: luneos-imsd/" IMSD_VERSION "\r\n");
+    if (sdp)
+        g_string_append_printf(m, "Content-Type: application/sdp\r\n"
+                                  "Content-Length: %zu\r\n\r\n%s", strlen(sdp), sdp);
+    else
+        g_string_append(m, "Content-Length: 0\r\n\r\n");
+    return g_string_free(m, FALSE);
+}
+
+static gboolean send_in_dialog(Call *c, const char *method, const char *extra,
+                               const char *sdp)
+{
+    g_autofree char *msg = build_request(c, method, c->remote_target, ++c->local_cseq,
+                                         NULL, c->route, extra, sdp);
+    GError *e = NULL;
+
+    if (!ims_reg_send(c->calls->reg, msg, &e)) {
+        g_warning("call %u: %s: %s", c->id, method, e->message);
+        g_error_free(e);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* ACK for a final response to our INVITE. A 2xx's ACK is a new transaction
+ * to the remote target over the route set; a failure's reuses the INVITE's
+ * branch and route. */
+static void send_ack(Call *c, gboolean ok)
+{
+    g_autofree char *initial_route = NULL;
+    g_autofree char *msg = NULL;
+    GError *e = NULL;
+
+    if (ok) {
+        msg = build_request(c, "ACK", c->remote_target, c->invite_cseq, NULL,
+                            c->route, NULL, NULL);
+    } else {
+        initial_route = ims_reg_route(c->calls->reg);
+        msg = build_request(c, "ACK", c->request_uri, c->invite_cseq,
+                            c->invite_branch, initial_route, NULL, NULL);
+    }
+    if (!ims_reg_send(c->calls->reg, msg, &e)) {
+        g_warning("call %u: ACK: %s", c->id, e->message);
+        g_error_free(e);
+    }
+}
+
+static void send_cancel(Call *c)
+{
+    g_autofree char *route = ims_reg_route(c->calls->reg);
+    /* CANCEL's To is the INVITE's, without the tag a 1xx added */
+    g_autofree char *to = g_strdup(c->to_hdr);
+    char *tag = strstr(to, ";tag=");
+    g_autofree char *msg = NULL;
+    GError *e = NULL;
+
+    if (tag)
+        *tag = '\0';
+    {
+        char *saved = c->to_hdr;
+
+        c->to_hdr = to;
+        msg = build_request(c, "CANCEL", c->request_uri, c->invite_cseq,
+                            c->invite_branch, route, NULL, NULL);
+        c->to_hdr = saved;
+    }
+    c->cancelled = TRUE;
+    if (!ims_reg_send(c->calls->reg, msg, &e)) {
+        g_warning("call %u: CANCEL: %s", c->id, e->message);
+        g_error_free(e);
+    }
+}
+
+/* ------------------------------------------------------- responses (UAS) */
+
+static char *build_response(osip_message_t *req, int code, const char *to_tag,
+                            const char *extra, const char *sdp)
+{
+    GString *m = g_string_new(NULL);
+    g_autofree char *from = to_str_from(req->from);
+    g_autofree char *to = to_str_from((osip_from_t *)req->to);
+    char *cid = NULL;
+    osip_generic_param_t *tagp = NULL;
+
+    g_string_append_printf(m, "SIP/2.0 %d %s\r\n", code, osip_message_get_reason(code));
+    for (int i = 0; ; i++) {
+        osip_via_t *v = NULL;
+        char *s = NULL;
+
+        if (osip_message_get_via(req, i, &v) != 0 || !v)
+            break;
+        if (osip_via_to_str(v, &s) == 0) {
+            g_string_append_printf(m, "Via: %s\r\n", s);
+            osip_free(s);
+        }
+    }
+    g_string_append_printf(m, "From: %s\r\n", from ? from : "");
+    if (to_tag && osip_to_get_tag(req->to, &tagp) != 0)
+        g_string_append_printf(m, "To: %s;tag=%s\r\n", to ? to : "", to_tag);
+    else
+        g_string_append_printf(m, "To: %s\r\n", to ? to : "");
+    if (osip_call_id_to_str(req->call_id, &cid) == 0) {
+        g_string_append_printf(m, "Call-ID: %s\r\n", cid);
+        osip_free(cid);
+    }
+    g_string_append_printf(m, "CSeq: %s %s\r\n", req->cseq->number, req->cseq->method);
+    if (extra)
+        g_string_append(m, extra);
+    g_string_append(m, "User-Agent: luneos-imsd/" IMSD_VERSION "\r\n");
+    if (sdp)
+        g_string_append_printf(m, "Content-Type: application/sdp\r\n"
+                                  "Content-Length: %zu\r\n\r\n%s", strlen(sdp), sdp);
+    else
+        g_string_append(m, "Content-Length: 0\r\n\r\n");
+    return g_string_free(m, FALSE);
+}
+
+static void respond(ImsCalls *calls, osip_message_t *req, int code, const char *to_tag,
+                    const char *extra, const char *sdp, ImsTpKind kind,
+                    const char *peer, guint16 pport, guint16 lport)
+{
+    g_autofree char *msg = build_response(req, code, to_tag, extra, sdp);
+    GError *e = NULL;
+
+    if (!ims_reg_reply(calls->reg, kind, peer, pport, lport, msg, &e)) {
+        g_warning("responding %d: %s", code, e->message);
+        g_error_free(e);
+    }
+}
+
+static const char *local_tag(Call *c)
+{
+    const char *t = strstr(c->from_hdr, ";tag=");
+
+    return t ? t + 5 : NULL;
+}
+
+/* 18x/2xx to the INVITE we received */
+static void invite_response(Call *c, int code, const char *sdp)
+{
+    ImsReg *reg = c->calls->reg;
+    g_autofree char *contact = ims_reg_contact(reg);
+    g_autofree char *rr = route_set(c->invite, FALSE);
+    GString *extra = g_string_new(NULL);
+
+    if (rr)
+        g_string_append_printf(extra, "Record-Route: %s\r\n", rr);
+    g_string_append_printf(extra, "Contact: %s\r\nAllow: " ALLOW "\r\n", contact);
+    if (code > 100 && code < 200 && c->reliable_18x)
+        g_string_append_printf(extra, "Require: 100rel\r\nRSeq: %u\r\n", ++c->rseq);
+    if (code >= 200 && code < 300)
+        g_string_append(extra, "P-Access-Network-Info: " PANI "\r\n");
+    respond(c->calls, c->invite, code, local_tag(c), extra->str, sdp, c->kind,
+            c->peer, c->peer_port, c->local_port);
+    g_string_free(extra, TRUE);
+}
+
+/* ------------------------------------------------------ MO responses */
+
+static void mo_response(Call *c, osip_message_t *msg)
+{
+    int code = msg->status_code;
+    osip_generic_param_t *tag = NULL;
+
+    if (g_strcmp0(msg->cseq->method, "INVITE")) {
+        if (!g_strcmp0(msg->cseq->method, "BYE") || !g_strcmp0(msg->cseq->method, "CANCEL"))
+            g_message("call %u: %s: %d", c->id, msg->cseq->method, code);
+        return;
+    }
+    if ((guint32)strtoul(msg->cseq->number, NULL, 10) != c->invite_cseq)
+        return;
+    if (code > 100 && !strstr(c->to_hdr, ";tag=") &&
+        osip_to_get_tag(msg->to, &tag) == 0 && tag && tag->gvalue) {
+        char *t = g_strdup_printf("%s;tag=%s", c->to_hdr, tag->gvalue);
+
+        g_free(c->to_hdr);
+        c->to_hdr = t;
+    }
+    if (code > 100 && code < 200) {
+        g_autofree char *target = contact_uri(msg);
+        g_autofree char *rseq = hdr(msg, "rseq", 0);
+
+        if (target) {
+            g_free(c->remote_target);
+            c->remote_target = g_steal_pointer(&target);
+            g_free(c->route);
+            c->route = route_set(msg, TRUE);
+        }
+        if (take_sdp(c, msg) && !c->media_on)
+            start_media(c);            /* early media: the network's ringback */
+        if (rseq && has_option(msg, "require", NULL, "100rel") && c->remote_target) {
+            guint32 r = (guint32)strtoul(rseq, NULL, 10);
+
+            if (r > c->prack_rseq) {
+                g_autofree char *rack = g_strdup_printf("RAck: %u %u INVITE\r\n", r,
+                                                        c->invite_cseq);
+
+                c->prack_rseq = r;
+                send_in_dialog(c, "PRACK", rack, NULL);
+            }
+        }
+        if (code == 180 || code == 183)
+            set_state(c, IMS_CALL_ALERTING);
+        return;
+    }
+    if (code >= 200 && code < 300) {
+        g_autofree char *target = contact_uri(msg);
+
+        if (target) {
+            g_free(c->remote_target);
+            c->remote_target = g_steal_pointer(&target);
+        }
+        g_free(c->route);
+        c->route = route_set(msg, TRUE);
+        if (!c->remote_target) {
+            g_warning("call %u: 2xx without a Contact", c->id);
+            end_call(c, IMS_CALL_END_ERROR);
+            return;
+        }
+        send_ack(c, TRUE);
+        c->confirmed = TRUE;
+        if (c->cancelled) {
+            /* answered while we were cancelling */
+            send_in_dialog(c, "BYE", NULL, NULL);
+            end_call(c, IMS_CALL_END_LOCAL);
+            return;
+        }
+        take_sdp(c, msg);
+        if (!c->remote.codec) {
+            g_warning("call %u: answered without usable media", c->id);
+            send_in_dialog(c, "BYE", NULL, NULL);
+            end_call(c, IMS_CALL_END_ERROR);
+            return;
+        }
+        start_media(c);
+        set_state(c, IMS_CALL_ACTIVE);
+        return;
+    }
+    if (code >= 300) {
+        send_ack(c, FALSE);
+        g_message("call %u: %d %s", c->id, code, msg->reason_phrase ? msg->reason_phrase : "");
+        end_call(c, c->cancelled ? IMS_CALL_END_LOCAL :
+                    (code == 486 || code == 600 || code == 603 || code == 480 ||
+                     code == 404 || code == 487) ? IMS_CALL_END_REMOTE :
+                    IMS_CALL_END_ERROR);
+    }
+}
+
+/* ------------------------------------------------------- requests in */
+
+static void new_invite(ImsCalls *calls, osip_message_t *msg, ImsTpKind kind,
+                       const char *peer, guint16 pport, guint16 lport)
+{
+    GError *e = NULL;
+    Call *c;
+    char *cid = NULL;
+    g_autofree char *tag = ims_random_token(6);
+
+    if (has_option(msg, "require", NULL, "precondition")) {
+        respond(calls, msg, 420, NULL, "Unsupported: precondition\r\n", NULL,
+                kind, peer, pport, lport);
+        return;
+    }
+    if (calls->calls) {
+        /* no call waiting yet */
+        respond(calls, msg, 486, tag, NULL, NULL, kind, peer, pport, lport);
+        return;
+    }
+    c = g_new0(Call, 1);
+    c->calls = calls;
+    c->id = free_id(calls);
+    c->incoming = TRUE;
+    c->state = IMS_CALL_INCOMING;
+    if (osip_call_id_to_str(msg->call_id, &cid) == 0) {
+        c->call_id = g_strdup(cid);
+        osip_free(cid);
+    }
+    osip_message_clone(msg, &c->invite);
+    c->kind = kind;
+    c->peer = g_strdup(peer);
+    c->peer_port = pport;
+    c->local_port = lport;
+    {
+        g_autofree char *to = to_str_from((osip_from_t *)msg->to);
+
+        c->from_hdr = g_strdup_printf("%s;tag=%s", to ? to : "", tag);
+    }
+    c->to_hdr = to_str_from(msg->from);
+    c->remote_target = contact_uri(msg);
+    c->route = route_set(msg, FALSE);
+    c->reliable_18x = has_option(msg, "require", NULL, "100rel");
+    caller_id(msg, &c->number, &c->name);
+    c->sdp_id = (guint64)g_get_real_time();
+    c->media = ims_media_new(ims_reg_vip(calls->reg), &e);
+    if (!c->media || !c->remote_target || !take_sdp(c, msg)) {
+        g_warning("incoming call refused: %s", e ? e->message :
+                  !c->remote_target ? "no Contact" : "no usable SDP offer");
+        g_clear_error(&e);
+        respond(calls, msg, c->remote_target ? 488 : 400, tag, NULL, NULL, kind,
+                peer, pport, lport);
+        call_free(c);
+        return;
+    }
+    calls->calls = g_list_append(calls->calls, c);
+    respond(calls, msg, 100, NULL, NULL, NULL, kind, peer, pport, lport);
+    invite_response(c, 180, NULL);
+    g_message("call %u: incoming", c->id);
+    changed(calls);
+    if (calls->ring)
+        calls->ring(calls, calls->user_data);
+}
+
+static void in_dialog(Call *c, osip_message_t *msg, ImsTpKind kind,
+                      const char *peer, guint16 pport, guint16 lport)
+{
+    ImsCalls *calls = c->calls;
+    const char *m = msg->sip_method;
+
+    if (!strcmp(m, "ACK")) {
+        if (c->incoming && c->state == IMS_CALL_ACTIVE)
+            c->confirmed = TRUE;
+        return;
+    }
+    if (!strcmp(m, "BYE")) {
+        respond(calls, msg, 200, NULL, NULL, NULL, kind, peer, pport, lport);
+        end_call(c, IMS_CALL_END_REMOTE);
+        return;
+    }
+    if (!strcmp(m, "CANCEL")) {
+        respond(calls, msg, 200, NULL, NULL, NULL, kind, peer, pport, lport);
+        if (c->incoming && c->state == IMS_CALL_INCOMING) {
+            invite_response(c, 487, NULL);
+            end_call(c, IMS_CALL_END_REMOTE);
+        }
+        return;
+    }
+    if (!strcmp(m, "PRACK")) {
+        respond(calls, msg, 200, NULL, NULL, NULL, kind, peer, pport, lport);
+        return;
+    }
+    if (!strcmp(m, "UPDATE") || !strcmp(m, "INVITE")) {
+        g_autofree char *answer = NULL;
+        g_autofree char *contact = ims_reg_contact(calls->reg);
+        g_autofree char *extra = g_strdup_printf("Contact: %s\r\nAllow: " ALLOW "\r\n",
+                                                 contact);
+
+        if (take_sdp(c, msg)) {
+            answer = ims_sdp_answer(ims_reg_vip(calls->reg), ims_media_port(c->media),
+                                    &c->remote, c->sdp_id, ++c->sdp_ver);
+            if (c->media_on)
+                start_media(c);        /* the far end moved */
+        }
+        respond(calls, msg, 200, NULL, extra, answer, kind, peer, pport, lport);
+        return;
+    }
+    respond(calls, msg, !strcmp(m, "OPTIONS") || !strcmp(m, "NOTIFY") ||
+                        !strcmp(m, "INFO") ? 200 : 501,
+            NULL, NULL, NULL, kind, peer, pport, lport);
+}
+
+void ims_calls_sip(ImsReg *reg, void *message, ImsTpKind kind, const char *peer,
+                   guint16 pport, guint16 lport, gpointer user_data)
+{
+    ImsCalls *calls = user_data;
+    osip_message_t *msg = message;
+    char *cid = NULL;
+    Call *c = NULL;
+
+    (void)reg;
+    if (!msg->call_id || !msg->cseq || osip_call_id_to_str(msg->call_id, &cid) != 0)
+        return;
+    c = find(calls, cid);
+    osip_free(cid);
+    if (MSG_IS_RESPONSE(msg)) {
+        if (c && !c->incoming)
+            mo_response(c, msg);
+        return;
+    }
+    if (c) {
+        in_dialog(c, msg, kind, peer, pport, lport);
+        return;
+    }
+    if (!strcmp(msg->sip_method, "INVITE")) {
+        new_invite(calls, msg, kind, peer, pport, lport);
+        return;
+    }
+    if (!strcmp(msg->sip_method, "ACK"))
+        return;
+    /* out of dialog: OPTIONS keep-alives and the like */
+    respond(calls, msg, !strcmp(msg->sip_method, "OPTIONS") ||
+                        !strcmp(msg->sip_method, "NOTIFY") ? 200 :
+                        !strcmp(msg->sip_method, "BYE") ||
+                        !strcmp(msg->sip_method, "CANCEL") ? 481 : 501,
+            NULL, NULL, NULL, kind, peer, pport, lport);
+}
+
+/* -------------------------------------------------------------- API */
+
+const char *ims_call_state_name(ImsCallState s)
+{
+    switch (s) {
+    case IMS_CALL_DIALING: return "dialing";
+    case IMS_CALL_ALERTING: return "alerting";
+    case IMS_CALL_INCOMING: return "incoming";
+    case IMS_CALL_ACTIVE: return "active";
+    case IMS_CALL_HELD: return "held";
+    }
+    return "unknown";
+}
+
+ImsCalls *ims_calls_new(ImsReg *reg, ImsCallsFunc changed_cb,
+                        ImsCallsDisconnectFunc disconnected, ImsCallsFunc ring,
+                        gpointer user_data)
+{
+    ImsCalls *calls = g_new0(ImsCalls, 1);
+
+    calls->reg = reg;
+    calls->changed = changed_cb;
+    calls->disconnected = disconnected;
+    calls->ring = ring;
+    calls->user_data = user_data;
+    calls->dtmf_queue = g_string_new(NULL);
+    ims_reg_set_sip_handler(reg, ims_calls_sip, calls);
+    return calls;
+}
+
+void ims_calls_free(ImsCalls *calls)
+{
+    if (!calls)
+        return;
+    ims_reg_set_sip_handler(calls->reg, NULL, NULL);
+    if (calls->dtmf_timer)
+        g_source_remove(calls->dtmf_timer);
+    g_list_free_full(calls->calls, (GDestroyNotify)call_free);
+    g_string_free(calls->dtmf_queue, TRUE);
+    g_free(calls->audiod_last);
+    g_free(calls);
+}
+
+/* the number as a request URI: tel:+... or a local number in the home
+ * network's context (TS 24.229 5.1.2A.1.5, RFC 3966) */
+static char *dial_uri(ImsCalls *calls, const char *number, GError **error)
+{
+    GString *digits = g_string_new(NULL);
+    gboolean intl = FALSE;
+
+    for (const char *p = number; *p; p++) {
+        if (*p == '+' && !digits->len && !intl)
+            intl = TRUE;
+        else if (g_ascii_isdigit(*p) || *p == '*' || *p == '#')
+            g_string_append_c(digits, *p);
+        else if (*p != ' ' && *p != '-' && *p != '(' && *p != ')' && *p != '.') {
+            g_string_free(digits, TRUE);
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                        "not a phone number");
+            return NULL;
+        }
+    }
+    if (!digits->len) {
+        g_string_free(digits, TRUE);
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "empty number");
+        return NULL;
+    }
+    if (intl) {
+        char *r = g_strdup_printf("tel:+%s", digits->str);
+
+        g_string_free(digits, TRUE);
+        return r;
+    }
+    {
+        char *r = g_strdup_printf("tel:%s;phone-context=%s", digits->str,
+                                  ims_reg_domain(calls->reg));
+
+        g_string_free(digits, TRUE);
+        return r;
+    }
+}
+
+guint ims_calls_dial(ImsCalls *calls, const char *number, GError **error)
+{
+    ImsReg *reg = calls->reg;
+    g_autofree char *ruri = NULL, *sdp = NULL, *msg = NULL, *route = NULL;
+    g_autofree char *tag = ims_random_token(6), *cid = ims_random_token(12);
+    g_autofree char *extra = NULL;
+    Call *c;
+
+    if (ims_reg_state(reg) != IMS_REG_REGISTERED || !ims_reg_voice(reg)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
+                    "IMS voice is not registered");
+        return 0;
+    }
+    if (calls->calls) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "a call is already up");
+        return 0;
+    }
+    if (!(ruri = dial_uri(calls, number, error)))
+        return 0;
+    c = g_new0(Call, 1);
+    c->calls = calls;
+    c->id = free_id(calls);
+    c->state = IMS_CALL_DIALING;
+    c->number = g_strdup(number);
+    c->media = ims_media_new(ims_reg_vip(reg), error);
+    if (!c->media) {
+        call_free(c);
+        return 0;
+    }
+    c->call_id = g_strdup_printf("%s@%s", cid, ims_reg_vip(reg));
+    c->from_hdr = g_strdup_printf("<%s>;tag=%s", ims_reg_public_uri(reg), tag);
+    c->to_hdr = g_strdup_printf("<%s>", ruri);
+    c->request_uri = g_strdup(ruri);
+    c->remote_target = g_strdup(ruri);
+    c->invite_branch = ims_random_token(8);
+    c->invite_cseq = c->local_cseq = 1;
+    c->sdp_id = (guint64)g_get_real_time();
+    sdp = ims_sdp_offer(ims_reg_vip(reg), ims_media_port(c->media), c->sdp_id, 0);
+    route = ims_reg_route(reg);
+    extra = g_strdup_printf("P-Preferred-Identity: <%s>\r\n"
+                            "Accept-Contact: *;+g.3gpp.icsi-ref=\"" MMTEL_ICSI "\"\r\n"
+                            "P-Preferred-Service: " MMTEL_SERVICE "\r\n"
+                            "Supported: 100rel, replaces\r\n"
+                            "Allow: " ALLOW "\r\n",
+                            ims_reg_public_uri(reg));
+    msg = build_request(c, "INVITE", ruri, c->invite_cseq, c->invite_branch, route,
+                        extra, sdp);
+    if (!ims_reg_send(reg, msg, error)) {
+        call_free(c);
+        return 0;
+    }
+    calls->calls = g_list_append(calls->calls, c);
+    g_message("call %u: dialing", c->id);
+    changed(calls);
+    return c->id;
+}
+
+gboolean ims_calls_answer(ImsCalls *calls, guint id, GError **error)
+{
+    Call *c = find_id(calls, id);
+    g_autofree char *answer = NULL;
+
+    if (!c || !c->incoming || c->state != IMS_CALL_INCOMING) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no call %u to answer", id);
+        return FALSE;
+    }
+    answer = ims_sdp_answer(ims_reg_vip(calls->reg), ims_media_port(c->media),
+                            &c->remote, c->sdp_id, 0);
+    invite_response(c, 200, answer);
+    start_media(c);
+    set_state(c, IMS_CALL_ACTIVE);
+    return TRUE;
+}
+
+gboolean ims_calls_hangup(ImsCalls *calls, guint id, ImsCallHangup how, GError **error)
+{
+    Call *c = find_id(calls, id);
+
+    if (!c) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no call %u", id);
+        return FALSE;
+    }
+    if (c->incoming && c->state == IMS_CALL_INCOMING) {
+        invite_response(c, how == IMS_CALL_HANGUP_BUSY ? 486 : 603, NULL);
+        end_call(c, IMS_CALL_END_LOCAL);
+        return TRUE;
+    }
+    if (!c->incoming && !c->confirmed) {
+        /* the call ends with the 487 to our INVITE, or a 2xx we then BYE */
+        if (!c->cancelled)
+            send_cancel(c);
+        return TRUE;
+    }
+    send_in_dialog(c, "BYE", NULL, NULL);
+    end_call(c, IMS_CALL_END_LOCAL);
+    return TRUE;
+}
+
+void ims_calls_drop_all(ImsCalls *calls)
+{
+    while (calls->calls)
+        end_call(calls->calls->data, IMS_CALL_END_ERROR);
+}
+
+static Call *active_call(ImsCalls *calls)
+{
+    for (GList *l = calls->calls; l; l = l->next) {
+        Call *c = l->data;
+
+        if (c->state == IMS_CALL_ACTIVE && c->media_on)
+            return c;
+    }
+    return NULL;
+}
+
+static gboolean dtmf_step(gpointer data)
+{
+    ImsCalls *calls = data;
+    Call *c = active_call(calls);
+
+    calls->dtmf_timer = 0;
+    if (!c) {
+        g_string_truncate(calls->dtmf_queue, 0);
+        calls->dtmf_down = FALSE;
+        return G_SOURCE_REMOVE;
+    }
+    if (calls->dtmf_down) {
+        ims_media_dtmf(c->media, 0, FALSE);
+        calls->dtmf_down = FALSE;
+        if (calls->dtmf_queue->len)
+            calls->dtmf_timer = g_timeout_add(DTMF_GAP_MS, dtmf_step, calls);
+        return G_SOURCE_REMOVE;
+    }
+    while (calls->dtmf_queue->len) {
+        char key = calls->dtmf_queue->str[0];
+
+        g_string_erase(calls->dtmf_queue, 0, 1);
+        if (ims_media_dtmf(c->media, key, TRUE)) {
+            calls->dtmf_down = TRUE;
+            calls->dtmf_timer = g_timeout_add(DTMF_TONE_MS, dtmf_step, calls);
+            break;
+        }
+    }
+    return G_SOURCE_REMOVE;
+}
+
+gboolean ims_calls_send_tones(ImsCalls *calls, const char *tones, GError **error)
+{
+    if (!active_call(calls)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no active call");
+        return FALSE;
+    }
+    for (const char *p = tones; *p; p++)
+        if (strchr("0123456789*#ABCDabcd", *p))
+            g_string_append_c(calls->dtmf_queue, *p);
+    if (!calls->dtmf_timer && !calls->dtmf_down)
+        dtmf_step(calls);
+    return TRUE;
+}
+
+GVariant *ims_calls_list(ImsCalls *calls)
+{
+    GVariantBuilder b;
+
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a(usbss)"));
+    for (GList *l = calls->calls; l; l = l->next) {
+        Call *c = l->data;
+
+        g_variant_builder_add(&b, "(usbss)", c->id, ims_call_state_name(c->state),
+                              c->incoming, c->number ? c->number : "",
+                              c->name ? c->name : "");
+    }
+    return g_variant_builder_end(&b);
+}

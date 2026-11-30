@@ -187,6 +187,100 @@ ImsRegState ims_reg_state(ImsReg *reg);
 const char *const *ims_reg_associated_uris(ImsReg *reg);
 const char *ims_reg_pcscf(ImsReg *reg);
 
+/* For the call module: everything the transport hands up that is not REGISTER
+ * traffic, while registered. msg is libosip2's osip_message_t. */
+typedef void (*ImsRegSipFunc)(ImsReg *reg, void *msg, ImsTpKind kind,
+                              const char *peer, guint16 peer_port,
+                              guint16 local_port, gpointer user_data);
+void ims_reg_set_voice(ImsReg *reg, gboolean voice);
+gboolean ims_reg_voice(ImsReg *reg);
+void ims_reg_set_sip_handler(ImsReg *reg, ImsRegSipFunc cb, gpointer data);
+/* a new request over the protected TCP connection to the P-CSCF */
+gboolean ims_reg_send(ImsReg *reg, const char *msg, GError **error);
+/* a response the way its request came */
+gboolean ims_reg_reply(ImsReg *reg, ImsTpKind kind, const char *peer,
+                       guint16 pport, guint16 lport, const char *msg,
+                       GError **error);
+const char *ims_reg_vip(ImsReg *reg);
+guint16 ims_reg_port_us(ImsReg *reg);
+const char *ims_reg_domain(ImsReg *reg);
+char *ims_reg_contact(ImsReg *reg);
+const char *ims_reg_public_uri(ImsReg *reg);
+char *ims_reg_route(ImsReg *reg);
+
+/* SDP for voice: AMR-WB/AMR octet-aligned, telephone-event */
+typedef struct {
+    char *addr;                      /* remote media address (IPv4) */
+    guint16 port;
+    int pt;
+    char *codec;                     /* "AMR-WB" or "AMR" */
+    guint clock;
+    char *fmtp;                      /* the remote's, echoed in an answer */
+    int dtmf_pt;                     /* -1: none */
+    gboolean send, recv;             /* from our side */
+} ImsSdpMedia;
+
+char *ims_sdp_offer(const char *vip, guint16 port, guint64 id, guint ver);
+char *ims_sdp_answer(const char *vip, guint16 port, const ImsSdpMedia *m,
+                     guint64 id, guint ver);
+gboolean ims_sdp_parse(const char *sdp, ImsSdpMedia *out, GError **error);
+void ims_sdp_media_clear(ImsSdpMedia *m);
+
+/* RTP media through GStreamer */
+typedef struct _ImsMedia ImsMedia;
+ImsMedia *ims_media_new(const char *vip, GError **error);
+guint16 ims_media_port(ImsMedia *m);
+gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error);
+gboolean ims_media_dtmf(ImsMedia *m, char key, gboolean start);
+void ims_media_stop(ImsMedia *m);
+void ims_media_free(ImsMedia *m);
+
+/* Voice calls */
+typedef enum {
+    IMS_CALL_DIALING,
+    IMS_CALL_ALERTING,
+    IMS_CALL_INCOMING,
+    IMS_CALL_ACTIVE,
+    IMS_CALL_HELD
+} ImsCallState;
+
+typedef enum {
+    IMS_CALL_END_LOCAL,
+    IMS_CALL_END_REMOTE,
+    IMS_CALL_END_ERROR
+} ImsCallEnd;
+
+typedef enum {
+    IMS_CALL_HANGUP_TERMINATE,
+    IMS_CALL_HANGUP_BUSY,             /* an incoming call: 486 */
+    IMS_CALL_HANGUP_DECLINE           /* an incoming call: 603 */
+} ImsCallHangup;
+
+typedef struct _ImsCalls ImsCalls;
+typedef void (*ImsCallsFunc)(ImsCalls *calls, gpointer user_data);
+typedef void (*ImsCallsDisconnectFunc)(ImsCalls *calls, guint id, ImsCallEnd why,
+                                       gpointer user_data);
+
+const char *ims_call_state_name(ImsCallState s);
+ImsCalls *ims_calls_new(ImsReg *reg, ImsCallsFunc changed,
+                        ImsCallsDisconnectFunc disconnected, ImsCallsFunc ring,
+                        gpointer user_data);
+void ims_calls_free(ImsCalls *calls);
+guint ims_calls_dial(ImsCalls *calls, const char *number, GError **error);
+gboolean ims_calls_answer(ImsCalls *calls, guint id, GError **error);
+gboolean ims_calls_hangup(ImsCalls *calls, guint id, ImsCallHangup how, GError **error);
+gboolean ims_calls_send_tones(ImsCalls *calls, const char *tones, GError **error);
+void ims_calls_drop_all(ImsCalls *calls);
+/* a(usbss): id, state, incoming, number, name */
+GVariant *ims_calls_list(ImsCalls *calls);
+void ims_calls_sip(ImsReg *reg, void *msg, ImsTpKind kind, const char *peer,
+                   guint16 pport, guint16 lport, gpointer user_data);
+
+/* audiod: the call mode for calls whose audio is on the host */
+void ims_audiod_init(GMainContext *ctx);
+/* lines_json: the "lines" array of phone/CallStatusUpdate */
+void ims_audiod_report(const char *lines_json);
+
 /* small helpers */
 void ims_random_bytes(void *buf, gsize len);
 char *ims_random_token(gsize bytes);

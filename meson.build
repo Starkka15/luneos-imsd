@@ -11,19 +11,27 @@ glib = dependency('glib-2.0', version : '>= 2.66')
 gio = dependency('gio-2.0')
 giounix = dependency('gio-unix-2.0')
 osip = dependency('libosip2')
+gst = dependency('gstreamer-1.0')
+ls2 = dependency('luna-service2')
 
-core = static_library('imsdcore', 'src/auth.c', 'src/env.c',
+core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c',
   dependencies : [glib, gio])
 
 executable('luneos-imsd',
   'src/main.c', 'src/ofono.c', 'src/reg.c', 'src/transport.c', 'src/xfrm.c',
+  'src/call.c', 'src/media.c', 'src/audiod.c',
   link_with : core,
-  dependencies : [glib, gio, giounix, osip],
+  dependencies : [glib, gio, giounix, osip, gst, ls2],
   install : true,
   install_dir : get_option('sbindir'))
 
 install_data('data/org.webosports.Ims.conf',
   install_dir : get_option('datadir') / 'dbus-1' / 'system.d')
+ls2dir = get_option('datadir') / 'luna-service2'
+install_data('data/ls2/org.webosports.ims.role.json', install_dir : ls2dir / 'roles.d')
+install_data('data/ls2/org.webosports.ims.perm.json',
+  install_dir : ls2dir / 'client-permissions.d')
+install_data('data/ls2/org.webosports.ims.manifest.json', install_dir : ls2dir / 'manifests.d')
 install_data('data/luneos-imsd.service',
   install_dir : get_option('prefix') / 'lib' / 'systemd' / 'system')
 
