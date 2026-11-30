@@ -94,7 +94,10 @@ static void add_probe(GstElement *el, const char *pad_name, GstPadProbeCallback 
     }
 }
 
-/* The far end's voice on its way to the speaker: the canceller's reference */
+/* The far end's voice on its way to the speaker: the canceller's reference,
+ * by its play time: the speaker plays gaps (the far end's silence, lost
+ * packets) as silence, and the reference has to as well. Without that a
+ * real call's echo came back: 1890 packets arrived in 70 s on the A3. */
 static GstPadProbeReturn aec_far_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
 {
     ImsMedia *m = data;
@@ -103,7 +106,8 @@ static GstPadProbeReturn aec_far_cb(GstPad *pad, GstPadProbeInfo *info, gpointer
 
     (void)pad;
     if (buf && gst_buffer_map(buf, &map, GST_MAP_READ)) {
-        ims_aec_far(m->aec, (const int16_t *)map.data, map.size / 2);
+        ims_aec_far_at(m->aec, GST_BUFFER_PTS_IS_VALID(buf) ? GST_BUFFER_PTS(buf) : UINT64_MAX,
+                       (const int16_t *)map.data, map.size / 2);
         gst_buffer_unmap(buf, &map);
     }
     return GST_PAD_PROBE_OK;

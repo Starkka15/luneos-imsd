@@ -34,6 +34,11 @@ ImsAecMode ims_aec_mode_from_string(const char *s);
 ImsAec *ims_aec_new(ImsAecMode mode, int rate, int delay_ms);
 /* What is played (the far end's voice), any number of samples. */
 void ims_aec_far(ImsAec *a, const int16_t *s, size_t n);
+/* The same, starting at play time pts_ns (UINT64_MAX: unknown). The
+ * speaker plays a gap in the times as silence, and the reference gets that
+ * silence too (up to a second), or from then on it runs ahead of the echo
+ * by the gap. */
+void ims_aec_far_at(ImsAec *a, uint64_t pts_ns, const int16_t *s, size_t n);
 /* The mic, any number of samples, cancelled in place. The output lags the
  * input by one 10 ms block (whole blocks are what the canceller takes). */
 void ims_aec_near(ImsAec *a, int16_t *s, size_t n);

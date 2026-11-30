@@ -10,6 +10,8 @@
  */
 #include "aec.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <vector>
@@ -31,12 +33,14 @@ struct ImsAec {
     rtc::scoped_refptr<webrtc::AudioProcessing> apm;
     webrtc::StreamConfig sc;
     size_t blk;
+    int rate;
     int delay_ms;
+    uint64_t far_next;  /* play time where the reference has got to */
     std::vector<int16_t> far;       /* < blk samples waiting */
     std::vector<int16_t> near_in;   /* < blk samples waiting */
     std::deque<int16_t> near_out;   /* processed, not yet handed back */
 
-    ImsAec(int rate) : sc(rate, 1), blk((size_t)rate / 100), delay_ms(0) {}
+    ImsAec(int r) : sc(r, 1), blk((size_t)r / 100), rate(r), delay_ms(0), far_next(UINT64_MAX) {}
 };
 
 extern "C" ImsAec *ims_aec_new(ImsAecMode mode, int rate, int delay_ms)
@@ -70,6 +74,27 @@ extern "C" void ims_aec_far(ImsAec *a, const int16_t *s, size_t n)
     for (; off + a->blk <= a->far.size(); off += a->blk)
         a->apm->ProcessReverseStream(a->far.data() + off, a->sc, a->sc, scratch);
     a->far.erase(a->far.begin(), a->far.begin() + (std::ptrdiff_t)off);
+}
+
+extern "C" void ims_aec_far_at(ImsAec *a, uint64_t pts_ns, const int16_t *s, size_t n)
+{
+    static const int16_t zeros[160] = { 0 };
+    const uint64_t ns = 1000000000u;
+
+    if (!a)
+        return;
+    if (pts_ns != UINT64_MAX && a->far_next != UINT64_MAX && pts_ns > a->far_next) {
+        uint64_t gap = std::min<uint64_t>((pts_ns - a->far_next) * (uint64_t)a->rate / ns,
+                                          (uint64_t)a->rate);
+        while (gap) {
+            size_t k = (size_t)std::min<uint64_t>(gap, 160);
+            ims_aec_far(a, zeros, k);
+            gap -= k;
+        }
+    }
+    if (pts_ns != UINT64_MAX)
+        a->far_next = pts_ns + (uint64_t)n * ns / (uint64_t)a->rate;
+    ims_aec_far(a, s, n);
 }
 
 extern "C" void ims_aec_near(ImsAec *a, int16_t *s, size_t n)
@@ -111,6 +136,7 @@ extern "C" void ims_aec_free(ImsAec *a)
 
 extern "C" ImsAec *ims_aec_new(ImsAecMode, int, int) { return nullptr; }
 extern "C" void ims_aec_far(ImsAec *, const int16_t *, size_t) {}
+extern "C" void ims_aec_far_at(ImsAec *, uint64_t, const int16_t *, size_t) {}
 extern "C" void ims_aec_near(ImsAec *, int16_t *, size_t) {}
 extern "C" int ims_aec_stats(ImsAec *, double *, int *) { return 0; }
 extern "C" void ims_aec_free(ImsAec *) {}

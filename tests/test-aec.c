@@ -71,6 +71,52 @@ static double erle(ImsAecMode mode, int delay_ms, int echo_ms)
     return r;
 }
 
+/* As a real call: the far end sends nothing in its silences, which the
+ * speaker plays as silence. The reference comes with its play times. */
+static double erle_gaps(gboolean timed)
+{
+    const size_t total = 8 * RATE, delay = 60 * RATE / 1000;
+    int16_t *played = g_new0(int16_t, total), *mic = g_new0(int16_t, total), *in = g_new0(int16_t, total);
+    ImsAec *a = ims_aec_new(IMS_AEC_FULL, RATE, 0);
+    size_t pos;
+    double r;
+
+    g_assert_nonnull(a);
+    seed = 7;
+    /* 20 ms frames: three talk, two silent */
+    for (pos = 0; pos < total; pos += 320) {
+        gboolean talk = (pos / 320) % 5 < 3;
+
+        for (size_t i = pos; i < pos + 320 && i < total; i++)
+            played[i] = talk ? noise() : 0;
+    }
+    for (size_t i = 0; i < total; i++)
+        in[i] = mic[i] = i >= delay ? played[i - delay] / 2 : 0;
+    for (pos = 0; pos < total; pos += 320) {
+        if ((pos / 320) % 5 < 3) {
+            if (timed)
+                ims_aec_far_at(a, (uint64_t)pos * 1000000000u / RATE, played + pos, 320);
+            else
+                ims_aec_far(a, played + pos, 320);
+        }
+        ims_aec_near(a, mic + pos, 320);
+    }
+    ims_aec_free(a);
+    r = 10 * log10(energy(in + 6 * RATE, 2 * RATE) / MAX(energy(mic + 6 * RATE, 2 * RATE), 1));
+    g_test_message("gaps %s: %.1f dB", timed ? "timed" : "untimed", r);
+    g_free(played);
+    g_free(mic);
+    g_free(in);
+    return r;
+}
+
+static void test_gaps(void)
+{
+    g_assert_cmpfloat(erle_gaps(TRUE), >, 12.0);
+    /* what the gaps did before the play times: the reference ran ahead */
+    g_assert_cmpfloat(erle_gaps(FALSE), <, 6.0);
+}
+
 static void test_full(void)
 {
     /* AEC3 finds the delay itself: no hint */
@@ -104,6 +150,7 @@ static void test_refused(void)
     g_assert_null(ims_aec_new(IMS_AEC_FULL, 44100, 0));
     /* the probes may run with no canceller */
     ims_aec_far(NULL, NULL, 0);
+    ims_aec_far_at(NULL, 0, NULL, 0);
     ims_aec_near(NULL, NULL, 0);
     ims_aec_free(NULL);
     {
@@ -124,5 +171,6 @@ int main(int argc, char **argv)
     g_test_add_func("/aec/refused", test_refused);
     g_test_add_func("/aec/lag-and-length", test_lag_and_length);
     g_test_add_func("/aec/full-cancels", test_full);
+    g_test_add_func("/aec/gaps-in-the-far-end", test_gaps);
     return g_test_run();
 }
