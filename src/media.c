@@ -30,7 +30,66 @@ struct _ImsMedia {
     /* RTP packets each way, written by the streaming threads */
     gint rx_packets, tx_packets;
     guint stats_timer;
+    /* bandwidth-efficient AMR on the wire: converted at the UDP elements */
+    int amr_pt;
+    gboolean amr_wb;
+    gint bad_packets;
 };
+
+/* AMR payload format conversion at the UDP boundary. Other payload types
+ * (telephone-event) pass; a packet that does not convert is dropped. */
+static GstPadProbeReturn convert(ImsMedia *m, GstPadProbeInfo *info, gboolean to_oa)
+{
+    GstBuffer *buf = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstMapInfo map;
+    GBytes *conv;
+
+    if (!gst_buffer_map(buf, &map, GST_MAP_READ))
+        return GST_PAD_PROBE_DROP;
+    if (map.size < 2 || (map.data[1] & 0x7f) != m->amr_pt) {
+        gst_buffer_unmap(buf, &map);
+        return GST_PAD_PROBE_OK;
+    }
+    conv = ims_amr_rtp_convert(m->amr_wb, to_oa, map.data, map.size);
+    gst_buffer_unmap(buf, &map);
+    if (!conv) {
+        if (g_atomic_int_add(&m->bad_packets, 1) == 0)
+            g_warning("media: dropping an AMR packet that does not convert");
+        return GST_PAD_PROBE_DROP;
+    }
+    {
+        GstBuffer *out = gst_buffer_new_wrapped_bytes(conv);
+
+        g_bytes_unref(conv);
+        gst_buffer_copy_into(out, buf, GST_BUFFER_COPY_METADATA, 0, (gsize)-1);
+        gst_buffer_unref(buf);
+        GST_PAD_PROBE_INFO_DATA(info) = out;
+    }
+    return GST_PAD_PROBE_OK;
+}
+
+static GstPadProbeReturn rx_convert_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    (void)pad;
+    return convert(data, info, TRUE);
+}
+
+static GstPadProbeReturn tx_convert_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
+{
+    (void)pad;
+    return convert(data, info, FALSE);
+}
+
+static void add_probe(GstElement *el, const char *pad_name, GstPadProbeCallback cb,
+                      gpointer data)
+{
+    GstPad *pad = gst_element_get_static_pad(el, pad_name);
+
+    if (pad) {
+        gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, cb, data, NULL);
+        gst_object_unref(pad);
+    }
+}
 
 static GstPadProbeReturn count_cb(GstPad *pad, GstPadProbeInfo *info, gpointer data)
 {
@@ -51,8 +110,9 @@ static void count_packets(GstElement *el, const char *pad_name, gint *counter)
 
 static void log_stats(ImsMedia *m, const char *when)
 {
-    g_message("media %s: %d RTP packets sent, %d received", when,
-              g_atomic_int_get(&m->tx_packets), g_atomic_int_get(&m->rx_packets));
+    g_message("media %s: %d RTP packets sent, %d received, %d dropped", when,
+              g_atomic_int_get(&m->tx_packets), g_atomic_int_get(&m->rx_packets),
+              g_atomic_int_get(&m->bad_packets));
 }
 
 static gboolean stats_cb(gpointer data)
@@ -175,6 +235,13 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
     g_atomic_int_set(&m->tx_packets, 0);
     count_packets(rx, "src", &m->rx_packets);
     count_packets(tx, "sink", &m->tx_packets);
+    m->amr_pt = remote->pt;
+    m->amr_wb = wb;
+    g_atomic_int_set(&m->bad_packets, 0);
+    if (!remote->octet_align) {
+        add_probe(rx, "src", rx_convert_cb, m);
+        add_probe(tx, "sink", tx_convert_cb, m);
+    }
     gst_object_unref(rx);
     gst_object_unref(tx);
     m->dtmf_pt = remote->dtmf_pt;
@@ -189,7 +256,8 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
         ims_media_stop(m);
         return FALSE;
     }
-    g_message("media: %s pt %d to %s:%u from %s:%u", remote->codec, remote->pt,
+    g_message("media: %s%s pt %d to %s:%u from %s:%u", remote->codec,
+              remote->octet_align ? "" : " (bandwidth-efficient)", remote->pt,
               remote->addr, remote->port, m->vip, m->port);
     m->stats_timer = g_timeout_add_seconds(5, stats_cb, m);
     return TRUE;

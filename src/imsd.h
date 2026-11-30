@@ -209,13 +209,14 @@ const char *ims_reg_public_uri(ImsReg *reg);
 char *ims_reg_route(ImsReg *reg);
 char *ims_reg_sec_agree_headers(ImsReg *reg);
 
-/* SDP for voice: AMR-WB/AMR octet-aligned, telephone-event */
+/* SDP for voice: AMR-WB/AMR, telephone-event */
 typedef struct {
     char *addr;                      /* remote media address (IPv4) */
     guint16 port;
     int pt;
     char *codec;                     /* "AMR-WB" or "AMR" */
     guint clock;
+    gboolean octet_align;            /* FALSE: bandwidth-efficient */
     char *fmtp;                      /* the remote's, echoed in an answer */
     int dtmf_pt;                     /* -1: none */
     gboolean send, recv;             /* from our side */
@@ -226,6 +227,15 @@ char *ims_sdp_answer(const char *vip, guint16 port, const ImsSdpMedia *m,
                      guint64 id, guint ver);
 gboolean ims_sdp_parse(const char *sdp, ImsSdpMedia *out, GError **error);
 void ims_sdp_media_clear(ImsSdpMedia *m);
+
+/* AMR RTP payload formats (RFC 4867 4.3/4.4) */
+int ims_amr_frame_bits(gboolean wb, guint ft);
+gssize ims_amr_be_to_oa(gboolean wb, const guint8 *in, gsize len,
+                        guint8 *out, gsize size);
+gssize ims_amr_oa_to_be(gboolean wb, const guint8 *in, gsize len,
+                        guint8 *out, gsize size);
+GBytes *ims_amr_rtp_convert(gboolean wb, gboolean to_octet_aligned,
+                            const guint8 *pkt, gsize len);
 
 /* RTP media through GStreamer */
 typedef struct _ImsMedia ImsMedia;

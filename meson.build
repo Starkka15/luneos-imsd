@@ -14,7 +14,7 @@ osip = dependency('libosip2')
 gst = dependency('gstreamer-1.0')
 ls2 = dependency('luna-service2')
 
-core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c',
+core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c',
   dependencies : [glib, gio])
 
 executable('luneos-imsd',
@@ -51,3 +51,8 @@ test_auth = executable('test-auth', 'tests/test-auth.c',
   link_with : core, dependencies : [glib, gio],
   include_directories : include_directories('src'))
 test('auth', test_auth)
+
+test_amr = executable('test-amr', 'tests/test-amr.c',
+  link_with : core, dependencies : [glib, gio],
+  include_directories : include_directories('src'))
+test('amr', test_amr)

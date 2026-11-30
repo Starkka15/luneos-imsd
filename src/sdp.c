@@ -1,9 +1,11 @@
 /*
- * SDP for IMS voice (TS 26.114): AMR-WB and AMR, octet-aligned, with
- * telephone-event for DTMF
+ * SDP for IMS voice (TS 26.114): AMR-WB and AMR with telephone-event for
+ * DTMF
  *
- * GStreamer's rtpamrpay/rtpamrdepay handle the octet-aligned payload
- * format only, so that is all we offer or accept.
+ * We offer the octet-aligned payload format, the one GStreamer's
+ * rtpamrpay/rtpamrdepay handle, and prefer it in an offer. A
+ * bandwidth-efficient-only offer is accepted too: media.c converts it at
+ * the UDP boundary (amr.c).
  *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
@@ -68,8 +70,11 @@ char *ims_sdp_answer(const char *vip, guint16 port, const ImsSdpMedia *m,
     else
         g_string_append_printf(s, "m=audio %u RTP/AVP %d\r\n", port, m->pt);
     g_string_append_printf(s, "a=rtpmap:%d %s/%u/1\r\n", m->pt, m->codec, m->clock);
-    g_string_append_printf(s, "a=fmtp:%d %s\r\n", m->pt,
-                           m->fmtp ? m->fmtp : "octet-align=1");
+    /* the remote's parameters, which carry its octet-align (absent: 0) */
+    if (m->fmtp)
+        g_string_append_printf(s, "a=fmtp:%d %s\r\n", m->pt, m->fmtp);
+    else if (m->octet_align)
+        g_string_append_printf(s, "a=fmtp:%d octet-align=1\r\n", m->pt);
     if (m->dtmf_pt >= 0)
         g_string_append_printf(s, "a=rtpmap:%d telephone-event/%u\r\na=fmtp:%d 0-15\r\n",
                                m->dtmf_pt, m->clock, m->dtmf_pt);
@@ -227,25 +232,31 @@ gboolean ims_sdp_parse(const char *sdp, ImsSdpMedia *out, GError **error)
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "no audio stream");
         return FALSE;
     }
-    /* the first supported format in the remote's order of preference */
-    for (guint i = 0; i < order->len && !out->codec; i++) {
-        Fmt *f = fmt_get(fmts, g_array_index(order, int, i));
+    /* the first AMR-WB or AMR in the remote's order of preference, an
+     * octet-aligned one if there is any: that needs no conversion */
+    for (int pass = 0; pass < 2 && !out->codec; pass++) {
+        for (guint i = 0; i < order->len && !out->codec; i++) {
+            Fmt *f = fmt_get(fmts, g_array_index(order, int, i));
+            gboolean oa;
 
-        if (!f || !f->name)
-            continue;
-        if ((!g_ascii_strcasecmp(f->name, "AMR-WB") && f->clock == 16000) ||
-            (!g_ascii_strcasecmp(f->name, "AMR") && f->clock == 8000)) {
-            if (!octet_aligned(f->fmtp))
+            if (!f || !f->name)
+                continue;
+            if (!(!g_ascii_strcasecmp(f->name, "AMR-WB") && f->clock == 16000) &&
+                !(!g_ascii_strcasecmp(f->name, "AMR") && f->clock == 8000))
+                continue;
+            oa = octet_aligned(f->fmtp);
+            if (oa != (pass == 0))
                 continue;
             out->pt = f->pt;
             out->codec = g_ascii_strup(f->name, -1);
             out->clock = f->clock;
+            out->octet_align = oa;
             out->fmtp = g_strdup(f->fmtp);
         }
     }
     if (!out->codec) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
-                    "no octet-aligned AMR-WB or AMR offered");
+                    "no AMR-WB or AMR offered");
         return FALSE;
     }
     /* telephone-event at the codec's clock rate */
