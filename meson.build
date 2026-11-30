@@ -35,6 +35,11 @@ install_data('data/ls2/org.webosports.ims.manifest.json', install_dir : ls2dir /
 install_data('data/luneos-imsd.service',
   install_dir : get_option('prefix') / 'lib' / 'systemd' / 'system')
 
+# a check of the call media on a device, without a call
+executable('media-loop', 'tools/media-loop.c', 'src/media.c',
+  link_with : core, dependencies : [glib, gio, gst],
+  include_directories : include_directories('src'))
+
 # The oFono extension that shows these calls as the modem's IMS calls
 ofono = dependency('ofono', required : get_option('ofono_plugin'))
 binderext = dependency('libofonobinderpluginext', required : get_option('ofono_plugin'))
@@ -56,3 +61,9 @@ test_amr = executable('test-amr', 'tests/test-amr.c',
   link_with : core, dependencies : [glib, gio],
   include_directories : include_directories('src'))
 test('amr', test_amr)
+
+# call.c with a fake registration and fake media
+test_call = executable('test-call', 'tests/test-call.c', 'src/call.c',
+  link_with : core, dependencies : [glib, gio, osip],
+  include_directories : include_directories('src'))
+test('call', test_call)

@@ -226,7 +226,9 @@ typedef struct {
 
 char *ims_sdp_offer(const char *vip, guint16 port, guint64 id, guint ver);
 char *ims_sdp_answer(const char *vip, guint16 port, const ImsSdpMedia *m,
-                     guint64 id, guint ver);
+                     guint64 id, guint ver, gboolean hold);
+char *ims_sdp_reoffer(const char *vip, guint16 port, const ImsSdpMedia *m,
+                      guint64 id, guint ver, gboolean hold, gboolean remote_hold);
 gboolean ims_sdp_parse(const char *sdp, ImsSdpMedia *out, GError **error);
 void ims_sdp_media_clear(ImsSdpMedia *m);
 

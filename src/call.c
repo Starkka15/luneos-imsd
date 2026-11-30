@@ -24,7 +24,7 @@
 #define MMTEL_SERVICE "urn:urn-7:3gpp-service.ims.icsi.mmtel"
 #define CALL_ALLOW "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, NOTIFY, OPTIONS, INFO"
 #define PANI "IEEE-802.11"
-#define DTMF_TONE_MS 120
+#define DTMF_TONE_MS 160
 #define DTMF_GAP_MS 80
 
 typedef struct {
@@ -59,6 +59,7 @@ typedef struct {
     ImsMedia *media;
     ImsSdpMedia remote;
     gboolean media_on;
+    char *media_key;                 /* what the running media was started for */
     guint64 sdp_id;
     guint sdp_ver;
 } Call;
@@ -325,6 +326,7 @@ static void call_free(Call *c)
 {
     ims_media_free(c->media);
     ims_sdp_media_clear(&c->remote);
+    g_free(c->media_key);
     if (c->pracked)
         g_hash_table_destroy(c->pracked);
     if (c->invite)
@@ -356,12 +358,29 @@ static void end_call(Call *c, ImsCallEnd why)
         calls->disconnected(calls, id, why, calls->user_data);
 }
 
+/* everything the media pipeline is built from */
+static char *media_key(const ImsSdpMedia *m)
+{
+    return g_strdup_printf("%s:%u pt %d %s/%u oa %d dtmf %d", m->addr ? m->addr : "",
+                           m->port, m->pt, m->codec ? m->codec : "", m->clock,
+                           m->octet_align, m->dtmf_pt);
+}
+
+/* (Re)start the media for the remote's SDP. The same SDP again (early media
+ * that the answer confirms, a session refresh) leaves it running: a restart
+ * drops a second or more of audio and reopens the call's streams. */
 static void start_media(Call *c)
 {
     GError *e = NULL;
+    g_autofree char *key = NULL;
 
     if (!c->remote.codec)
         return;
+    key = media_key(&c->remote);
+    if (c->media_on && !g_strcmp0(key, c->media_key))
+        return;
+    g_free(c->media_key);
+    c->media_key = g_steal_pointer(&key);
     if (!ims_media_start(c->media, &c->remote, &e)) {
         g_warning("call %u: media: %s", c->id, e->message);
         g_error_free(e);
@@ -369,6 +388,7 @@ static void start_media(Call *c)
     }
     c->media_on = TRUE;
 }
+
 
 static gboolean take_sdp(Call *c, osip_message_t *msg)
 {
@@ -683,8 +703,10 @@ static void mo_response(Call *c, osip_message_t *msg)
             end_call(c, IMS_CALL_END_ERROR);
             return;
         }
-        start_media(c);
+        /* the call is up now: its start time is the answer's, not when
+         * the media pipeline is ready */
         set_state(c, IMS_CALL_ACTIVE);
+        start_media(c);
         return;
     }
     if (code >= 300) {
@@ -797,7 +819,7 @@ static void in_dialog(Call *c, osip_message_t *msg, ImsTpKind kind,
 
         if (take_sdp(c, msg)) {
             answer = ims_sdp_answer(ims_reg_vip(calls->reg), ims_media_port(c->media),
-                                    &c->remote, c->sdp_id, ++c->sdp_ver);
+                                    &c->remote, c->sdp_id, ++c->sdp_ver, FALSE);
             if (c->media_on)
                 start_media(c);        /* the far end moved */
         }
@@ -996,10 +1018,10 @@ gboolean ims_calls_answer(ImsCalls *calls, guint id, GError **error)
         return FALSE;
     }
     answer = ims_sdp_answer(ims_reg_vip(calls->reg), ims_media_port(c->media),
-                            &c->remote, c->sdp_id, 0);
+                            &c->remote, c->sdp_id, 0, FALSE);
     invite_response(c, 200, answer);
-    start_media(c);
     set_state(c, IMS_CALL_ACTIVE);
+    start_media(c);
     return TRUE;
 }
 
@@ -1067,6 +1089,7 @@ static gboolean dtmf_step(gpointer data)
 
         g_string_erase(calls->dtmf_queue, 0, 1);
         if (ims_media_dtmf(c->media, key, TRUE)) {
+            g_message("call %u: DTMF %c", c->id, key);
             calls->dtmf_down = TRUE;
             calls->dtmf_timer = g_timeout_add(DTMF_TONE_MS, dtmf_step, calls);
             break;

@@ -239,7 +239,7 @@ static void test_sdp_be_only(void)
     g_assert_cmpstr(m.codec, ==, "AMR-WB");
     g_assert_false(m.octet_align);
     g_assert_cmpint(m.dtmf_pt, ==, 111);
-    ans = ims_sdp_answer("10.0.0.2", 30000, &m, 2, 1);
+    ans = ims_sdp_answer("10.0.0.2", 30000, &m, 2, 1, FALSE);
     g_assert_nonnull(strstr(ans, "a=fmtp:116 mode-change-capability=2;max-red=0\r\n"));
     g_assert_null(strstr(ans, "octet-align"));
     ims_sdp_media_clear(&m);
@@ -265,7 +265,7 @@ static void test_sdp_prefers_octet_aligned(void)
     g_assert_true(ims_sdp_parse(sdp, &m, NULL));
     g_assert_cmpint(m.pt, ==, 97);
     g_assert_true(m.octet_align);
-    ans = ims_sdp_answer("10.0.0.2", 30000, &m, 2, 1);
+    ans = ims_sdp_answer("10.0.0.2", 30000, &m, 2, 1, FALSE);
     g_assert_nonnull(strstr(ans, "a=fmtp:97 octet-align=1;mode-change-capability=2\r\n"));
     ims_sdp_media_clear(&m);
 
@@ -274,8 +274,63 @@ static void test_sdp_prefers_octet_aligned(void)
     g_assert_cmpstr(m.codec, ==, "AMR");
     g_assert_false(m.octet_align);
     g_clear_pointer(&ans, g_free);
-    ans = ims_sdp_answer("10.0.0.2", 30000, &m, 2, 1);
+    ans = ims_sdp_answer("10.0.0.2", 30000, &m, 2, 1, FALSE);
     g_assert_null(strstr(ans, "a=fmtp:118"));
+    ims_sdp_media_clear(&m);
+}
+
+/* answers follow the offer's direction (RFC 3264 6.1); a call we hold
+ * ourselves takes nothing in */
+static void test_sdp_answer_direction(void)
+{
+    static const struct { const char *offer; gboolean hold; const char *answer; } t[] = {
+        { "sendrecv", FALSE, "sendrecv" }, { "sendonly", FALSE, "recvonly" },
+        { "recvonly", FALSE, "sendonly" }, { "inactive", FALSE, "inactive" },
+        { "sendrecv", TRUE, "sendonly" },  { "sendonly", TRUE, "inactive" },
+    };
+
+    for (gsize i = 0; i < G_N_ELEMENTS(t); i++) {
+        g_autofree char *offer = g_strdup_printf(
+            "v=0\r\no=- 1 1 IN IP4 10.0.0.1\r\ns=-\r\nc=IN IP4 10.0.0.1\r\nt=0 0\r\n"
+            "m=audio 30000 RTP/AVP 97\r\na=rtpmap:97 AMR-WB/16000\r\n"
+            "a=fmtp:97 octet-align=1\r\na=%s\r\n", t[i].offer);
+        g_autofree char *want = g_strdup_printf("a=%s\r\n", t[i].answer);
+        g_autofree char *ans = NULL;
+        ImsSdpMedia m;
+
+        g_assert_true(ims_sdp_parse(offer, &m, NULL));
+        ans = ims_sdp_answer("10.0.0.2", 30000, &m, 2, 1, t[i].hold);
+        g_assert_nonnull(strstr(ans, want));
+        ims_sdp_media_clear(&m);
+    }
+}
+
+/* re-offers: sendonly holds, sendrecv resumes; a remote that holds us
+ * gets nothing sent (inactive / recvonly) */
+static void test_sdp_reoffer_direction(void)
+{
+    static const struct { gboolean hold, remote_hold; const char *dir; } t[] = {
+        { TRUE, FALSE, "sendonly" }, { FALSE, FALSE, "sendrecv" },
+        { TRUE, TRUE, "inactive" },  { FALSE, TRUE, "recvonly" },
+    };
+    ImsSdpMedia m = { 0 };
+
+    m.addr = g_strdup("10.0.0.1");
+    m.port = 30000;
+    m.pt = 97;
+    m.codec = g_strdup("AMR-WB");
+    m.clock = 16000;
+    m.octet_align = TRUE;
+    m.dtmf_pt = 100;
+    for (gsize i = 0; i < G_N_ELEMENTS(t); i++) {
+        g_autofree char *want = g_strdup_printf("a=%s\r\n", t[i].dir);
+        g_autofree char *o = ims_sdp_reoffer("10.0.0.2", 30000, &m, 2, 3,
+                                             t[i].hold, t[i].remote_hold);
+
+        g_assert_nonnull(strstr(o, want));
+        g_assert_nonnull(strstr(o, "o=- 2 3 IN IP4 10.0.0.2\r\n"));
+        g_assert_nonnull(strstr(o, "m=audio 30000 RTP/AVP 97 100\r\n"));
+    }
     ims_sdp_media_clear(&m);
 }
 
@@ -290,5 +345,7 @@ int main(int argc, char **argv)
     g_test_add_func("/amr/rtp", test_rtp);
     g_test_add_func("/sdp/be-only", test_sdp_be_only);
     g_test_add_func("/sdp/prefers-octet-aligned", test_sdp_prefers_octet_aligned);
+    g_test_add_func("/sdp/answer-direction", test_sdp_answer_direction);
+    g_test_add_func("/sdp/reoffer-direction", test_sdp_reoffer_direction);
     return g_test_run();
 }

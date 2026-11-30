@@ -205,8 +205,14 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
         }
     }
     if (remote->dtmf_pt >= 0)
-        dtmf = g_strdup_printf(" rtpdtmfsrc name=dtmf clock-rate=%u pt=%d ! mux.",
-                               remote->clock, remote->dtmf_pt);
+        /* The caps pin the event clock to the voice's: unpinned, the
+         * source took 8000 from the mux on an AMR-WB call. The priority pad
+         * holds the voice back while a key is down (RFC 4733 2.5.1.2). The
+         * final packet of an event goes out three times (2.5.1.4); the
+         * element's default sent it once. */
+        dtmf = g_strdup_printf(" rtpdtmfsrc name=dtmf clock-rate=%u pt=%d packet-redundancy=3 ! "
+                               "application/x-rtp,clock-rate=%u ! mux.priority_sink_0",
+                               remote->clock, remote->dtmf_pt, remote->clock);
     /* transmit: mic -> AMR -> RTP (+ DTMF events) -> udp
      * receive: udp -> jitter buffer -> only the voice payload -> speaker */
     desc = g_strdup_printf(
@@ -269,6 +275,7 @@ gboolean ims_media_dtmf(ImsMedia *m, char key, gboolean start)
     static const char keys[] = "0123456789*#ABCD";
     const char *k = strchr(keys, g_ascii_toupper(key));
     GstElement *src;
+    GstPad *pad;
     GstStructure *s;
     gboolean ok;
 
@@ -287,8 +294,17 @@ gboolean ims_media_dtmf(ImsMedia *m, char key, gboolean start)
     else
         s = gst_structure_new("dtmf-event", "type", G_TYPE_INT, 1,
                               "start", G_TYPE_BOOLEAN, FALSE, NULL);
-    ok = gst_element_send_event(src, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM, s));
+    /* On its source pad: gst_element_send_event() on a base source turns
+     * an upstream event down (FALSE) without the element seeing it, and
+     * no key was ever sent. */
+    pad = gst_element_get_static_pad(src, "src");
     gst_object_unref(src);
+    if (!pad) {
+        gst_structure_free(s);
+        return FALSE;
+    }
+    ok = gst_pad_send_event(pad, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM, s));
+    gst_object_unref(pad);
     if (ok)
         m->dtmf_on = start;
     return ok;

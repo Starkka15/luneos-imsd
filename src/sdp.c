@@ -58,8 +58,14 @@ char *ims_sdp_offer(const char *vip, guint16 port, guint64 id, guint ver)
     return g_string_free(s, FALSE);
 }
 
-char *ims_sdp_answer(const char *vip, guint16 port, const ImsSdpMedia *m,
-                     guint64 id, guint ver)
+static const char *direction(gboolean send, gboolean recv)
+{
+    return send ? (recv ? "sendrecv" : "sendonly") : (recv ? "recvonly" : "inactive");
+}
+
+/* the one codec agreed on, in the direction given */
+static char *sdp_one(const char *vip, guint16 port, const ImsSdpMedia *m,
+                     guint64 id, guint ver, gboolean send, gboolean recv)
 {
     GString *s = g_string_new(NULL);
 
@@ -78,8 +84,27 @@ char *ims_sdp_answer(const char *vip, guint16 port, const ImsSdpMedia *m,
     if (m->dtmf_pt >= 0)
         g_string_append_printf(s, "a=rtpmap:%d telephone-event/%u\r\na=fmtp:%d 0-15\r\n",
                                m->dtmf_pt, m->clock, m->dtmf_pt);
-    g_string_append(s, "a=ptime:20\r\na=maxptime:240\r\na=sendrecv\r\n");
+    g_string_append_printf(s, "a=ptime:20\r\na=maxptime:240\r\na=%s\r\n",
+                           direction(send, recv));
     return g_string_free(s, FALSE);
+}
+
+/* An answer goes the way the offer allows (RFC 3264 6.1): sendonly is
+ * answered recvonly, inactive inactive. hold: we hold the call ourselves,
+ * so we take nothing in whatever the offer says. */
+char *ims_sdp_answer(const char *vip, guint16 port, const ImsSdpMedia *m,
+                     guint64 id, guint ver, gboolean hold)
+{
+    return sdp_one(vip, port, m, id, ver, m->send, m->recv && !hold);
+}
+
+/* A new offer in a dialog (RFC 3264 8.4, TS 24.610 4.5.2.1): the codec in
+ * use, sendonly to hold or sendrecv to resume, and never sending to a
+ * remote that holds us itself (inactive / recvonly then). */
+char *ims_sdp_reoffer(const char *vip, guint16 port, const ImsSdpMedia *m,
+                      guint64 id, guint ver, gboolean hold, gboolean remote_hold)
+{
+    return sdp_one(vip, port, m, id, ver, !remote_hold, !hold);
 }
 
 typedef struct {
