@@ -1192,6 +1192,14 @@ static void test_conference_party_by_asserted_number(void)
     teardown(calls);
 }
 
+/* a header of a message we sent, or NULL */
+static char *opt_header(const char *msg, const char *name)
+{
+    g_autofree char *key = g_strdup_printf("\r\n%s: ", name);
+
+    return strstr(msg, key) ? sent_header(msg, name) : NULL;
+}
+
 /* up to the focus answering, call 2 from tel:+31622222222; the factory
  * INVITE is returned */
 static char *focus_up_tel(ImsCalls *calls)
@@ -1232,6 +1240,81 @@ static void test_conference_refer_tel_party(void)
     teardown(calls);
 }
 
+/* run the main loop until we send more than n messages, or for up to
+ * secs: g_timeout_add_seconds() may fire up to a second late */
+static void run_until_sent(guint n, guint secs)
+{
+    gint64 end = g_get_monotonic_time() + (gint64)secs * G_USEC_PER_SEC;
+
+    while (sent->len <= n && g_get_monotonic_time() < end)
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(10000);
+}
+
+/* the conference-info SUBSCRIBE goes inside the focus's dialog, and is
+ * refreshed before it runs out */
+static void test_conference_subscribe_in_dialog(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = focus_up_tel(calls);
+    g_autofree char *sub = g_strdup(find_sent("SUBSCRIBE ", NULL));
+    const char *refer = find_sent("REFER ", NULL);
+    g_autofree char *inv_cid = sent_header(invite, "Call-ID");
+    g_autofree char *inv_from = sent_header(invite, "From");
+    g_autofree char *cid = sent_header(sub, "Call-ID"), *from = sent_header(sub, "From");
+    g_autofree char *to = sent_header(sub, "To"), *refer_to = sent_header(refer, "To");
+    g_autofree char *cseq = sent_header(sub, "CSeq"), *refer_cseq = sent_header(refer, "CSeq");
+    g_autofree char *route = opt_header(sub, "Route"), *refer_route = opt_header(refer, "Route");
+    g_autofree char *ok = NULL, *cseq2 = NULL, *plain = NULL;
+    const char *cl;
+    gint64 start;
+    guint n;
+
+    g_assert_cmpstr(cid, ==, inv_cid);
+    g_assert_cmpstr(from, ==, inv_from);
+    g_assert_cmpstr(to, ==, refer_to);
+    g_assert_nonnull(strstr(to, ";tag="));
+    g_assert_cmpstr(route, ==, refer_route);
+    g_assert_cmpstr(cseq, ==, "2 SUBSCRIBE");
+    g_assert_cmpstr(refer_cseq, !=, "2 REFER");
+    g_assert_nonnull(strstr(sub, "\r\nExpires: 3600\r\n"));
+    g_assert_nonnull(strstr(sub, "\r\nEvent: conference\r\n"));
+    /* the focus grants 4 s: the refresh comes halfway, well before the end
+     * (g_timeout_add_seconds() may be up to a second late) */
+    plain = response_to(sub, 200, "OK", NULL);
+    cl = strstr(plain, "Content-Length:");
+    ok = g_strdup_printf("%.*sExpires: 4\r\n%s", (int)(cl - plain), plain, cl);
+    n = sent->len;
+    feed(ok);
+    g_assert_cmpuint(sent->len, ==, n);
+    start = g_get_monotonic_time();
+    run_until_sent(n, 6);
+    g_assert_cmpuint(sent->len, ==, n + 1);
+    g_assert_cmpint(g_get_monotonic_time() - start, >=, 3 * G_USEC_PER_SEC / 2);
+    g_assert_cmpint(g_get_monotonic_time() - start, <, 7 * G_USEC_PER_SEC / 2);
+    g_assert_true(g_str_has_prefix(last_sent(), "SUBSCRIBE "));
+    cseq2 = sent_header(last_sent(), "CSeq");
+    g_assert_cmpuint(strtoul(cseq2, NULL, 10), >, strtoul(refer_cseq, NULL, 10));
+    teardown(calls);
+}
+
+/* a refused SUBSCRIBE is not refreshed */
+static void test_conference_subscribe_refused(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = focus_up_tel(calls);
+    g_autofree char *sub = g_strdup(find_sent("SUBSCRIBE ", NULL));
+    g_autofree char *plain = response_to(sub, 403, "Forbidden", NULL);
+    const char *cl = strstr(plain, "Content-Length:");
+    g_autofree char *no = g_strdup_printf("%.*sExpires: 2\r\n%s", (int)(cl - plain), plain, cl);
+    guint n = sent->len;
+
+    feed(no);
+    run_until_sent(n, 3);
+    g_assert_cmpuint(sent->len, ==, n);
+    teardown(calls);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1268,6 +1351,8 @@ int main(int argc, char **argv)
     g_test_add_func("/call/conference-refers-refused", test_conference_refers_refused);
     g_test_add_func("/call/conference-freed-mid-merge", test_conference_freed_mid_merge);
     g_test_add_func("/call/conference-refer-tel-party", test_conference_refer_tel_party);
+    g_test_add_func("/call/conference-subscribe-in-dialog", test_conference_subscribe_in_dialog);
+    g_test_add_func("/call/conference-subscribe-refused", test_conference_subscribe_refused);
     g_test_add_func("/call/conference-needs-two", test_conference_needs_two);
     g_test_add_func("/call/conference-party-by-asserted-number",
                     test_conference_party_by_asserted_number);

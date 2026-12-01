@@ -21,7 +21,7 @@
  * (an INVITE to the conference factory), into which each call is REFERred
  * with Replaces; the network then ends the calls' own dialogs and they stay
  * as the conference's parties, with its state and its media. The focus's
- * conference-info (RFC 4575, a SUBSCRIBE in a dialog of its own) tells which
+ * conference-info (RFC 4575, subscribed to inside that dialog) tells which
  * party has left. The focus's dialog is not one of the calls the API lists.
  *
  * Preconditions (RFC 3312) are not supported: we do not list them and
@@ -93,9 +93,8 @@ typedef struct {
     gboolean in_conf;                /* a party: its own dialog replaced */
     guint32 refer_cseq;              /* a party: the REFER that brings it in */
     char *party_uri;                 /* a party: the far end, for the REFER */
-    char *sub_call_id;               /* the focus: the conference subscription */
-    char *sub_from;
-    guint32 sub_cseq;
+    gboolean subscribed;             /* the focus: conference-info asked for */
+    guint sub_timer;                 /* the focus: the subscription's refresh */
 } Call;
 
 typedef struct _Merge Merge;
@@ -283,7 +282,7 @@ static Call *find(ImsCalls *calls, const char *call_id)
     for (GList *l = calls->calls; l; l = l->next) {
         Call *c = l->data;
 
-        if (!g_strcmp0(c->call_id, call_id) || !g_strcmp0(c->sub_call_id, call_id))
+        if (!g_strcmp0(c->call_id, call_id))
             return c;
     }
     return NULL;
@@ -448,8 +447,8 @@ static void call_free(Call *c)
     g_free(c->peer);
     g_free(c->pending_invite);
     g_free(c->party_uri);
-    g_free(c->sub_call_id);
-    g_free(c->sub_from);
+    if (c->sub_timer)
+        g_source_remove(c->sub_timer);
     g_free(c);
 }
 
@@ -897,31 +896,49 @@ static gboolean merge_refer(ImsCalls *calls, Call *p)
     return TRUE;
 }
 
-/* the focus answered: subscribe to its conference-info, REFER the calls */
+#define CONF_SUB_EXPIRES 3600
+
+/* conference-info (RFC 4575) inside the focus's own dialog: Vodafone NL
+ * refuses one out of it (403; its MBN has confEvtSubOutOfDialog=0) */
 static void conf_subscribe(Call *conf)
 {
-    ImsCalls *calls = conf->calls;
-    g_autofree char *tag = ims_random_token(6), *cid = ims_random_token(12);
-    g_autofree char *msg = NULL;
-    char *from = conf->from_hdr, *to = conf->to_hdr, *call_id = conf->call_id;
-    g_autofree char *sub_to = g_strdup_printf("<%s>", conf->remote_target);
-    GError *e = NULL;
+    if (send_in_dialog(conf, "SUBSCRIBE", "Event: conference\r\n"
+                       "Accept: application/conference-info+xml\r\n"
+                       "Expires: " G_STRINGIFY(CONF_SUB_EXPIRES) "\r\n", NULL))
+        conf->subscribed = TRUE;
+}
 
-    conf->sub_call_id = g_strdup_printf("%s@%s", cid, ims_reg_vip(calls->reg));
-    conf->sub_from = g_strdup_printf("<%s>;tag=%s", ims_reg_public_uri(calls->reg), tag);
-    conf->from_hdr = conf->sub_from;
-    conf->to_hdr = sub_to;
-    conf->call_id = conf->sub_call_id;
-    msg = build_request(conf, "SUBSCRIBE", conf->remote_target, ++conf->sub_cseq, NULL,
-                        conf->route, "Event: conference\r\n"
-                        "Accept: application/conference-info+xml\r\nExpires: 3600\r\n", NULL);
-    conf->from_hdr = from;
-    conf->to_hdr = to;
-    conf->call_id = call_id;
-    if (!ims_reg_send(calls->reg, msg, &e)) {
-        g_warning("conference: SUBSCRIBE: %s", e->message);
-        g_error_free(e);
+static gboolean conf_resubscribe(gpointer data)
+{
+    Call *conf = data;
+
+    conf->sub_timer = 0;
+    conf_subscribe(conf);
+    return G_SOURCE_REMOVE;
+}
+
+/* the focus's answer to the SUBSCRIBE: refresh a minute before it runs
+ * out, or halfway through a short one */
+static void conf_sub_response(Call *conf, osip_message_t *msg)
+{
+    g_autofree char *exp = NULL;
+    guint expires = CONF_SUB_EXPIRES, delay;
+
+    if (msg->status_code < 200)
+        return;
+    if (msg->status_code >= 300) {
+        g_message("conference: SUBSCRIBE refused: %d", msg->status_code);
+        return;
     }
+    exp = hdr(msg, "expires", 0);
+    if (exp)
+        expires = (guint)strtoul(exp, NULL, 10);
+    if (!expires)
+        return;                         /* over at once */
+    delay = expires > 120 ? expires - 60 : MAX(expires / 2, 1);
+    if (conf->sub_timer)
+        g_source_remove(conf->sub_timer);
+    conf->sub_timer = g_timeout_add_seconds(delay, conf_resubscribe, conf);
 }
 
 static void conf_up(Call *conf)
@@ -1332,7 +1349,7 @@ static void mo_response(Call *c, osip_message_t *msg)
          * the media pipeline is ready */
         set_state(c, IMS_CALL_ACTIVE);
         start_media(c);
-        if (c->is_conf && !c->sub_call_id)
+        if (c->is_conf && !c->subscribed)
             conf_up(c);
         return;
     }
@@ -1508,8 +1525,10 @@ void ims_calls_sip(ImsReg *reg, void *message, ImsTpKind kind, const char *peer,
             refer_response(c, msg);
             return;
         }
-        if (c->is_conf && !g_strcmp0(msg->cseq->method, "SUBSCRIBE"))
+        if (c->is_conf && !g_strcmp0(msg->cseq->method, "SUBSCRIBE")) {
+            conf_sub_response(c, msg);
             return;
+        }
         if (!g_strcmp0(msg->cseq->method, "INVITE") &&
             (guint32)strtoul(msg->cseq->number, NULL, 10) != c->invite_cseq)
             reinvite_response(c, msg);
