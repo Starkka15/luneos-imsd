@@ -311,8 +311,19 @@ gboolean ims_calls_hold(ImsCalls *calls, guint id, gboolean hold,
  * one. done runs once all of it is through. */
 gboolean ims_calls_swap(ImsCalls *calls, gboolean hangup_active,
                         ImsCallsDoneFunc done, gpointer user_data, GError **error);
+/* merge the two calls into a network conference (TS 24.147 5.3.1.5.3,
+ * RFC 4579): an INVITE to the conference factory, then a REFER with Replaces
+ * for each call. The calls stay, as the conference's parties: their state is
+ * the conference's, a hang-up takes one party out (REFER with method=BYE),
+ * the last one ends it. With a conference already up, the other call joins
+ * it. done runs once every REFER is answered. */
+gboolean ims_calls_conference(ImsCalls *calls, ImsCallsDoneFunc done,
+                              gpointer user_data, GError **error);
+/* the factory URI; NULL for the default of TS 23.003 13.10,
+ * sip:mmtel@conf-factory.<home domain> */
+void ims_calls_set_conference_factory(ImsCalls *calls, const char *uri);
 void ims_calls_drop_all(ImsCalls *calls);
-/* a(usbss): id, state, incoming, number, name */
+/* a(usbssb): id, state, incoming, number, name, in a conference */
 GVariant *ims_calls_list(ImsCalls *calls);
 void ims_calls_sip(ImsReg *reg, void *msg, ImsTpKind kind, const char *peer,
                    guint16 pport, guint16 lport, gpointer user_data);

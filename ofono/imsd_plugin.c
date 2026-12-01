@@ -79,6 +79,8 @@ static BINDER_EXT_CALL_STATE imsd_state(const char *s)
         return BINDER_EXT_CALL_STATE_ALERTING;
     if (!g_strcmp0(s, "incoming"))
         return BINDER_EXT_CALL_STATE_INCOMING;
+    if (!g_strcmp0(s, "waiting"))
+        return BINDER_EXT_CALL_STATE_WAITING;
     return BINDER_EXT_CALL_STATE_INVALID;
 }
 
@@ -87,20 +89,21 @@ static void imsd_link_set_calls(ImsdLink *link, GVariant *list)
     GVariantIter it;
     guint id;
     const char *state, *number, *name;
-    gboolean incoming;
+    gboolean incoming, mpty;
 
     g_ptr_array_set_size(link->calls, 0);
     if (list) {
         g_variant_iter_init(&it, list);
-        while (g_variant_iter_next(&it, "(u&sb&s&s)", &id, &state, &incoming,
-                                   &number, &name)) {
+        while (g_variant_iter_next(&it, "(u&sb&s&sb)", &id, &state, &incoming,
+                                   &number, &name, &mpty)) {
             BinderExtCallInfo *ci = g_new0(BinderExtCallInfo, 1);
 
             ci->call_id = id;
             ci->type = BINDER_EXT_CALL_TYPE_VOICE;
             ci->state = imsd_state(state);
             ci->flags = BINDER_EXT_CALL_FLAG_IMS |
-                        (incoming ? BINDER_EXT_CALL_FLAG_INCOMING : 0);
+                        (incoming ? BINDER_EXT_CALL_FLAG_INCOMING : 0) |
+                        (mpty ? BINDER_EXT_CALL_FLAG_MPTY : 0);
             ci->toa = number[0] == '+' ? BINDER_EXT_TOA_INTERNATIONAL
                                        : BINDER_EXT_TOA_LOCAL;
             /* oFono wants the number without the plus for international */
@@ -230,7 +233,7 @@ static void imsd_appeared(GDBusConnection *c, const char *name, const char *owne
                            G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, -1,
                            NULL, imsd_got_props, link);
     g_dbus_connection_call(c, IMSD_NAME, IMSD_PATH, IMSD_CALLS, "GetCalls", NULL,
-                           G_VARIANT_TYPE("(a(usbss))"), G_DBUS_CALL_FLAGS_NONE, -1,
+                           G_VARIANT_TYPE("(a(usbssb))"), G_DBUS_CALL_FLAGS_NONE, -1,
                            NULL, imsd_got_calls, link);
 }
 

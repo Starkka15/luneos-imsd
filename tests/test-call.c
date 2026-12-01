@@ -100,9 +100,16 @@ static void changed(ImsCalls *calls, gpointer data)
 
     (void)data;
     g_variant_iter_init(&it, list);
-    while (g_variant_iter_next(&it, "(u&sb&s&s)", &id, &state, &incoming, &number, &name))
+    while (g_variant_iter_next(&it, "(u&sb&s&sb)", &id, &state, &incoming, &number, &name, NULL))
         g_string_append_printf(events, "state:%s ", state);
     g_variant_unref(g_variant_ref_sink(list));
+}
+
+static void disconnected(ImsCalls *calls, guint id, ImsCallEnd why, gpointer data)
+{
+    (void)calls; (void)data;
+    g_string_append_printf(events, "disc:%u:%s ", id, why == IMS_CALL_END_LOCAL ? "local" :
+                           why == IMS_CALL_END_REMOTE ? "remote" : "error");
 }
 
 static ImsCalls *setup(void)
@@ -111,7 +118,7 @@ static ImsCalls *setup(void)
     events = g_string_new(NULL);
     media_starts = 0;
     media_stops = 0;
-    return ims_calls_new(&fake_reg, changed, NULL, NULL, NULL);
+    return ims_calls_new(&fake_reg, changed, disconnected, NULL, NULL);
 }
 
 static void teardown(ImsCalls *calls)
@@ -531,7 +538,7 @@ static const char *state_of(ImsCalls *calls, guint want)
 
     state[0] = '\0';
     g_variant_iter_init(&it, list);
-    while (g_variant_iter_next(&it, "(u&sb&s&s)", &id, &st, &incoming, &number, &name))
+    while (g_variant_iter_next(&it, "(u&sb&s&sb)", &id, &st, &incoming, &number, &name, NULL))
         if (id == want)
             g_strlcpy(state, st, sizeof(state));
     g_variant_unref(g_variant_ref_sink(list));
@@ -796,6 +803,334 @@ static void test_swap_held_and_waiting(void)
     teardown(calls);
 }
 
+/* ------------------------------------------------------- conference */
+
+/* the last message we sent that starts with prefix and holds text */
+static const char *find_sent(const char *prefix, const char *text)
+{
+    for (guint i = sent->len; i > 0; i--) {
+        const char *m = g_ptr_array_index(sent, i - 1);
+
+        if (g_str_has_prefix(m, prefix) && (!text || strstr(m, text)))
+            return m;
+    }
+    return NULL;
+}
+
+static gboolean mpty_of(ImsCalls *calls, guint want)
+{
+    GVariant *list = ims_calls_list(calls);
+    GVariantIter it;
+    guint id;
+    const char *st, *number, *name;
+    gboolean incoming, mpty, found = FALSE;
+
+    g_variant_iter_init(&it, list);
+    while (g_variant_iter_next(&it, "(u&sb&s&sb)", &id, &st, &incoming, &number, &name, &mpty))
+        if (id == want)
+            found = mpty;
+    g_variant_unref(g_variant_ref_sink(list));
+    return found;
+}
+
+static void ack_in2(void)
+{
+    feed("ACK sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+         "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKin2c\r\n"
+         "From: <sip:+31622222222@ims.example.org>;tag=far2\r\n"
+         "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in2@far\r\nCSeq: 1 ACK\r\n"
+         "Content-Length: 0\r\n\r\n");
+}
+
+/* call 1 held, call 2 active; in2: call 2's INVITE, NULL for the plain one */
+static void two_calls_with(ImsCalls *calls, const char *in2_text)
+{
+    g_autofree char *in2 = in2_text ? g_strdup(in2_text) :
+                           second_invite("in2@far", "+31622222222");
+
+    incoming_answered(calls);
+    feed(in2);
+    g_assert_true(ims_calls_swap(calls, FALSE, NULL, NULL, NULL));
+    answer_last_reinvite("recvonly");
+    ack_in2();
+}
+
+static void two_calls(ImsCalls *calls)
+{
+    two_calls_with(calls, NULL);
+}
+
+/* the network's BYE of a call's own dialog, once it is in the conference */
+static void bye_dialog(const char *call_id, const char *from)
+{
+    g_autofree char *bye = g_strdup_printf(
+        "BYE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKbye%s\r\n"
+        "From: %s\r\nTo: <sip:me@ims.example.org>;tag=x\r\nCall-ID: %s\r\nCSeq: 9 BYE\r\n"
+        "Content-Length: 0\r\n\r\n", call_id, from, call_id);
+
+    feed(bye);
+}
+
+/* the merge up to the two REFERs answered 202 and both dialogs replaced;
+ * in2/user2: call 2's INVITE and its URI's user (NULL: the plain one) */
+static void merged_with(ImsCalls *calls, const char *in2, const char *user2)
+{
+    g_autofree char *invite = NULL, *ok = NULL, *body = sdp(32000, "sendrecv");
+    g_autofree char *r1 = NULL, *r2 = NULL, *a1 = NULL, *a2 = NULL;
+    const char *m;
+
+    g_autofree char *refer2 = g_strdup_printf("Refer-To: <sip:%s@ims.example.org?Replaces=in2%%40far%%3Bto-tag%%3Dfar2%%3Bfrom-tag%%3D",
+                                              user2 ? user2 : "+31622222222");
+    g_autofree char *from2 = g_strdup_printf("<sip:%s@ims.example.org>;tag=far2",
+                                             user2 ? user2 : "+31622222222");
+
+    two_calls_with(calls, in2);
+    done_ok = -1;
+    g_assert_true(ims_calls_conference(calls, op_done, NULL, NULL));
+    /* call 2 is held first */
+    g_assert_nonnull(strstr(last_sent(), "Call-ID: in2@far\r\n"));
+    g_assert_nonnull(strstr(last_sent(), "a=sendonly\r\n"));
+    answer_last_reinvite("recvonly");
+    /* then the INVITE to the conference factory (TS 23.003 13.10) */
+    invite = g_strdup(last_sent());
+    g_assert_true(g_str_has_prefix(invite,
+                  "INVITE sip:mmtel@conf-factory.ims.example.org SIP/2.0\r\n"));
+    ok = invite_response(invite, 200, "OK", NULL, body);
+    feed(ok);
+    g_assert_nonnull(find_sent("ACK sip:far@10.0.0.1:5060 ", NULL));
+    m = find_sent("SUBSCRIBE sip:far@10.0.0.1:5060 ", "\r\nEvent: conference\r\n");
+    g_assert_nonnull(m);
+    /* a REFER per call, replacing its dialog as the far end sees it */
+    r1 = g_strdup(find_sent("REFER sip:far@10.0.0.1:5060 ",
+                            "Refer-To: <sip:+31611111111@ims.example.org?Replaces=in1%40far%3Bto-tag%3Dfar%3Bfrom-tag%3D"));
+    r2 = g_strdup(find_sent("REFER sip:far@10.0.0.1:5060 ", refer2));
+    g_assert_nonnull(r1);
+    g_assert_nonnull(r2);
+    g_assert_cmpint(done_ok, ==, -1);
+    a1 = response_to(r1, 202, "Accepted", NULL);
+    feed(a1);
+    g_assert_cmpint(done_ok, ==, -1);
+    a2 = response_to(r2, 202, "Accepted", NULL);
+    feed(a2);
+    g_assert_cmpint(done_ok, ==, 1);
+    /* the network ends the old dialogs: the calls stay, as parties */
+    bye_dialog("in1@far", "<sip:+31611111111@ims.example.org>;tag=far");
+    bye_dialog("in2@far", from2);
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 200 "));
+    g_assert_null(strstr(events->str, "disc:"));
+}
+
+static void merged(ImsCalls *calls)
+{
+    merged_with(calls, NULL, NULL);
+}
+
+static void test_conference_merge(void)
+{
+    ImsCalls *calls = setup();
+
+    merged(calls);
+    g_assert_cmpstr(state_of(calls, 1), ==, "active");
+    g_assert_cmpstr(state_of(calls, 2), ==, "active");
+    g_assert_true(mpty_of(calls, 1));
+    g_assert_true(mpty_of(calls, 2));
+    /* the focus's dialog is not a call */
+    {
+        GVariant *list = ims_calls_list(calls);
+
+        g_assert_cmpuint(g_variant_n_children(list), ==, 2);
+        g_variant_unref(g_variant_ref_sink(list));
+    }
+    /* DTMF goes on in the conference */
+    g_assert_true(ims_calls_send_tones(calls, "1", NULL));
+    teardown(calls);
+}
+
+/* one party hung up: a REFER with method=BYE, the other stays; the last
+ * one ends the conference with a BYE to the focus */
+static void test_conference_drop_party(void)
+{
+    ImsCalls *calls = setup();
+
+    merged(calls);
+    g_assert_true(ims_calls_hangup(calls, 1, IMS_CALL_HANGUP_TERMINATE, NULL));
+    g_assert_true(g_str_has_prefix(last_sent(), "REFER sip:far@10.0.0.1:5060 "));
+    g_assert_nonnull(strstr(last_sent(),
+                     "\r\nRefer-To: <sip:+31611111111@ims.example.org;method=BYE>\r\n"));
+    g_assert_cmpstr(state_of(calls, 1), ==, "");
+    g_assert_cmpstr(state_of(calls, 2), ==, "active");
+    g_assert_nonnull(strstr(events->str, "disc:1:local "));
+    g_assert_true(ims_calls_hangup(calls, 2, IMS_CALL_HANGUP_TERMINATE, NULL));
+    g_assert_true(g_str_has_prefix(last_sent(), "BYE sip:far@10.0.0.1:5060 "));
+    g_assert_nonnull(strstr(events->str, "disc:2:local "));
+    {
+        GVariant *list = ims_calls_list(calls);
+
+        g_assert_cmpuint(g_variant_n_children(list), ==, 0);
+        g_variant_unref(g_variant_ref_sink(list));
+    }
+    teardown(calls);
+}
+
+/* conference-info says a party left: that call ends; the last leaving
+ * ends the conference */
+static void test_conference_party_leaves(void)
+{
+    ImsCalls *calls = setup();
+    const char *sub;
+    g_autofree char *sub_cid = NULL, *notify = NULL, *notify2 = NULL;
+    static const char xml1[] =
+        "<?xml version=\"1.0\"?>\n<conference-info xmlns=\"urn:ietf:params:xml:ns:conference-info\""
+        " entity=\"sip:conf1@ims.example.org\" state=\"partial\" version=\"2\">"
+        "<users><user entity=\"tel:+31611111111\" state=\"deleted\"/>"
+        "<user entity=\"sip:+31622222222@ims.example.org\" state=\"full\"><endpoint entity=\"x\">"
+        "<status>connected</status></endpoint></user></users></conference-info>";
+    static const char xml2[] =
+        "<conference-info xmlns=\"urn:ietf:params:xml:ns:conference-info\" state=\"partial\">"
+        "<users><user entity=\"sip:0622222222@ims.example.org\"><endpoint>"
+        "<status>disconnected</status></endpoint></user></users></conference-info>";
+
+    merged(calls);
+    sub = find_sent("SUBSCRIBE ", NULL);
+    sub_cid = sent_header(sub, "Call-ID");
+    notify = g_strdup_printf("NOTIFY sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKn1\r\n"
+        "From: <sip:conf1@ims.example.org>;tag=f1\r\nTo: <sip:me@ims.example.org>;tag=s\r\n"
+        "Call-ID: %s\r\nCSeq: 1 NOTIFY\r\nEvent: conference\r\n"
+        "Subscription-State: active;expires=3600\r\n"
+        "Content-Type: application/conference-info+xml\r\n"
+        "Content-Length: %zu\r\n\r\n%s", sub_cid, strlen(xml1), xml1);
+    feed(notify);
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 200 "));
+    g_assert_nonnull(strstr(events->str, "disc:1:remote "));
+    g_assert_cmpstr(state_of(calls, 2), ==, "active");
+    notify2 = g_strdup_printf("NOTIFY sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKn2\r\n"
+        "From: <sip:conf1@ims.example.org>;tag=f1\r\nTo: <sip:me@ims.example.org>;tag=s\r\n"
+        "Call-ID: %s\r\nCSeq: 2 NOTIFY\r\nEvent: conference\r\n"
+        "Subscription-State: active;expires=3600\r\n"
+        "Content-Type: application/conference-info+xml\r\n"
+        "Content-Length: %zu\r\n\r\n%s", sub_cid, strlen(xml2), xml2);
+    feed(notify2);
+    g_assert_nonnull(strstr(events->str, "disc:2:remote "));
+    g_assert_nonnull(find_sent("BYE sip:far@10.0.0.1:5060 ", NULL));
+    teardown(calls);
+}
+
+/* the conference is held as one: a re-INVITE in the focus's dialog, and
+ * both parties follow */
+static void test_conference_hold(void)
+{
+    ImsCalls *calls = setup();
+
+    merged(calls);
+    done_ok = -1;
+    g_assert_true(ims_calls_swap(calls, FALSE, op_done, NULL, NULL));
+    g_assert_true(g_str_has_prefix(last_sent(), "INVITE sip:far@10.0.0.1:5060 "));
+    g_assert_null(strstr(last_sent(), "Call-ID: in1@far"));
+    g_assert_null(strstr(last_sent(), "Call-ID: in2@far"));
+    g_assert_nonnull(strstr(last_sent(), "a=sendonly\r\n"));
+    answer_last_reinvite("recvonly");
+    g_assert_cmpint(done_ok, ==, 1);
+    g_assert_cmpstr(state_of(calls, 1), ==, "held");
+    g_assert_cmpstr(state_of(calls, 2), ==, "held");
+    teardown(calls);
+}
+
+/* the factory refuses: the merge fails, both calls stay as they are */
+static void test_conference_factory_refused(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = NULL, *fail = NULL;
+
+    two_calls(calls);
+    done_ok = -1;
+    g_assert_true(ims_calls_conference(calls, op_done, NULL, NULL));
+    answer_last_reinvite("recvonly");
+    invite = g_strdup(last_sent());
+    g_assert_true(g_str_has_prefix(invite, "INVITE sip:mmtel@conf-factory."));
+    fail = invite_response(invite, 403, "Forbidden", NULL, NULL);
+    feed(fail);
+    g_assert_cmpint(done_ok, ==, 0);
+    g_assert_cmpstr(state_of(calls, 1), ==, "held");
+    g_assert_cmpstr(state_of(calls, 2), ==, "held");
+    g_assert_false(mpty_of(calls, 1));
+    g_assert_null(strstr(events->str, "disc:"));
+    /* and they can be merged again */
+    g_assert_true(ims_calls_conference(calls, NULL, NULL, NULL));
+    teardown(calls);
+}
+
+/* one REFER refused: the merge fails; that call is no party */
+static void test_conference_refer_refused(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = NULL, *ok = NULL, *r1 = NULL, *r2 = NULL;
+    g_autofree char *a1 = NULL, *f2 = NULL, *body = sdp(32000, "sendrecv");
+
+    two_calls(calls);
+    done_ok = -1;
+    g_assert_true(ims_calls_conference(calls, op_done, NULL, NULL));
+    answer_last_reinvite("recvonly");
+    invite = g_strdup(last_sent());
+    ok = invite_response(invite, 200, "OK", NULL, body);
+    feed(ok);
+    r1 = g_strdup(find_sent("REFER ", "Replaces=in1%40far"));
+    r2 = g_strdup(find_sent("REFER ", "Replaces=in2%40far"));
+    a1 = response_to(r1, 202, "Accepted", NULL);
+    f2 = response_to(r2, 403, "Forbidden", NULL);
+    feed(a1);
+    feed(f2);
+    g_assert_cmpint(done_ok, ==, 0);
+    g_assert_true(mpty_of(calls, 1));
+    g_assert_false(mpty_of(calls, 2));
+    teardown(calls);
+}
+
+/* merging needs two calls */
+static void test_conference_needs_two(void)
+{
+    ImsCalls *calls = setup();
+
+    incoming_answered(calls);
+    g_assert_false(ims_calls_conference(calls, NULL, NULL, NULL));
+    teardown(calls);
+}
+
+/* a party whose URI is a name, with its number asserted: conference-info
+ * that names the number still ends it */
+static void test_conference_party_by_asserted_number(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *offer = sdp(31000, "sendrecv");
+    g_autofree char *in2 = g_strdup_printf(
+        "INVITE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKin2@far\r\n"
+        "From: <sip:bob@ims.example.org>;tag=far2\r\n"
+        "To: <sip:me@ims.example.org>\r\nCall-ID: in2@far\r\nCSeq: 1 INVITE\r\n"
+        "P-Asserted-Identity: <tel:+31622222222>\r\n"
+        "Contact: <sip:far2@10.0.0.1:5060>\r\nContent-Type: application/sdp\r\n"
+        "Content-Length: %zu\r\n\r\n%s", strlen(offer), offer);
+    g_autofree char *sub_cid = NULL, *notify = NULL;
+    static const char xml[] =
+        "<conference-info xmlns=\"urn:ietf:params:xml:ns:conference-info\" state=\"partial\">"
+        "<users><user entity=\"tel:+31622222222\" state=\"deleted\"/></users></conference-info>";
+
+    merged_with(calls, in2, "bob");
+    sub_cid = sent_header(find_sent("SUBSCRIBE ", NULL), "Call-ID");
+    notify = g_strdup_printf("NOTIFY sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKn3\r\n"
+        "From: <sip:conf1@ims.example.org>;tag=f1\r\nTo: <sip:me@ims.example.org>;tag=s\r\n"
+        "Call-ID: %s\r\nCSeq: 1 NOTIFY\r\nEvent: conference\r\n"
+        "Content-Type: application/conference-info+xml\r\n"
+        "Content-Length: %zu\r\n\r\n%s", sub_cid, strlen(xml), xml);
+    feed(notify);
+    g_assert_nonnull(strstr(events->str, "disc:2:remote "));
+    g_assert_cmpstr(state_of(calls, 1), ==, "active");
+    teardown(calls);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -823,5 +1158,14 @@ int main(int argc, char **argv)
     g_test_add_func("/call/waiting-cancelled", test_waiting_cancelled);
     g_test_add_func("/call/swap-hold-refused-keeps-held", test_swap_hold_refused_keeps_held);
     g_test_add_func("/call/swap-held-and-waiting", test_swap_held_and_waiting);
+    g_test_add_func("/call/conference-merge", test_conference_merge);
+    g_test_add_func("/call/conference-drop-party", test_conference_drop_party);
+    g_test_add_func("/call/conference-party-leaves", test_conference_party_leaves);
+    g_test_add_func("/call/conference-hold", test_conference_hold);
+    g_test_add_func("/call/conference-factory-refused", test_conference_factory_refused);
+    g_test_add_func("/call/conference-refer-refused", test_conference_refer_refused);
+    g_test_add_func("/call/conference-needs-two", test_conference_needs_two);
+    g_test_add_func("/call/conference-party-by-asserted-number",
+                    test_conference_party_by_asserted_number);
     return g_test_run();
 }

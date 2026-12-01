@@ -17,6 +17,13 @@
  * answered with the active call held or ended; a dial while a call is
  * active holds that call first.
  *
+ * Conference (TS 24.147, RFC 4579): our own dialog with the network's focus
+ * (an INVITE to the conference factory), into which each call is REFERred
+ * with Replaces; the network then ends the calls' own dialogs and they stay
+ * as the conference's parties, with its state and its media. The focus's
+ * conference-info (RFC 4575, a SUBSCRIBE in a dialog of its own) tells which
+ * party has left. The focus's dialog is not one of the calls the API lists.
+ *
  * Preconditions (RFC 3312) are not supported: we do not list them and
  * refuse an INVITE that requires them.
  *
@@ -31,7 +38,7 @@
 
 #define MMTEL_ICSI "urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"
 #define MMTEL_SERVICE "urn:urn-7:3gpp-service.ims.icsi.mmtel"
-#define CALL_ALLOW "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, NOTIFY, OPTIONS, INFO"
+#define CALL_ALLOW "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, NOTIFY, OPTIONS, INFO, REFER"
 #define PANI "IEEE-802.11"
 #define DTMF_TONE_MS 160
 #define DTMF_GAP_MS 80
@@ -80,11 +87,26 @@ typedef struct {
     char *pending_invite;            /* MO: sent once the active call is held */
     ImsCallsDoneFunc op_done;
     gpointer op_data;
+
+    /* conference */
+    gboolean is_conf;                /* our dialog with the focus, not a call */
+    gboolean joining;                /* a party: REFERred, its REFER accepted */
+    gboolean in_conf;                /* a party: its own dialog replaced */
+    guint32 refer_cseq;              /* a party: the REFER that brings it in */
+    char *party_uri;                 /* a party: the far end, for the REFER */
+    char *sub_call_id;               /* the focus: the conference subscription */
+    char *sub_from;
+    guint32 sub_cseq;
 } Call;
+
+typedef struct _Merge Merge;
 
 struct _ImsCalls {
     ImsReg *reg;
     GList *calls;
+    Call *conf;                      /* the focus's dialog, while there is one */
+    Merge *merge;                    /* a conference being made */
+    char *factory;                   /* NULL: TS 23.003 13.10 */
     ImsCallsFunc changed;
     ImsCallsDisconnectFunc disconnected;
     ImsCallsFunc ring;
@@ -262,10 +284,16 @@ static Call *find(ImsCalls *calls, const char *call_id)
     for (GList *l = calls->calls; l; l = l->next) {
         Call *c = l->data;
 
-        if (!g_strcmp0(c->call_id, call_id))
+        if (!g_strcmp0(c->call_id, call_id) || !g_strcmp0(c->sub_call_id, call_id))
             return c;
     }
     return NULL;
+}
+
+/* a party of the conference (or one on its way in) */
+static gboolean party(const Call *c)
+{
+    return c->in_conf || c->joining;
 }
 
 static Call *find_id(ImsCalls *calls, guint id)
@@ -284,10 +312,27 @@ static Call *find_state(ImsCalls *calls, ImsCallState state)
     for (GList *l = calls->calls; l; l = l->next) {
         Call *c = l->data;
 
-        if (c->state == state)
+        if (c->state == state && !c->is_conf)
             return c;
     }
     return NULL;
+}
+
+/* calls as the user sees them: a conference counts once */
+static guint call_groups(ImsCalls *calls)
+{
+    guint n = 0;
+    gboolean conf = FALSE;
+
+    for (GList *l = calls->calls; l; l = l->next) {
+        Call *c = l->data;
+
+        if (c->is_conf || party(c))
+            conf = TRUE;
+        else
+            n++;
+    }
+    return n + conf;
 }
 
 /* a call not set up yet: one at a time */
@@ -315,6 +360,8 @@ static void report_audiod(ImsCalls *calls)
 
         const char *state;
 
+        if (c->is_conf)
+            continue;                  /* its parties are the calls */
         /* Outgoing calls are reported from the dial on: the phone app
          * tells audiod "in call" then, and without a host-media line audiod
          * would take it for a modem call and switch the card's profile.
@@ -352,9 +399,18 @@ static void set_state(Call *c, ImsCallState s)
 {
     if (c->state == s)
         return;
-    g_message("call %u: %s -> %s", c->id, ims_call_state_name(c->state),
-              ims_call_state_name(s));
+    g_message("%s %u: %s -> %s", c->is_conf ? "conference" : "call", c->id,
+              ims_call_state_name(c->state), ims_call_state_name(s));
     c->state = s;
+    if (c->is_conf && (s == IMS_CALL_ACTIVE || s == IMS_CALL_HELD)) {
+        /* the parties go with it */
+        for (GList *l = c->calls->calls; l; l = l->next) {
+            Call *p = l->data;
+
+            if (party(p))
+                p->state = s;
+        }
+    }
     changed(c->calls);
 }
 
@@ -392,18 +448,45 @@ static void call_free(Call *c)
     g_free(c->invite_branch);
     g_free(c->peer);
     g_free(c->pending_invite);
+    g_free(c->party_uri);
+    g_free(c->sub_call_id);
+    g_free(c->sub_from);
     g_free(c);
 }
+
+static void merge_call_gone(ImsCalls *calls, Call *c);
 
 static void end_call(Call *c, ImsCallEnd why)
 {
     ImsCalls *calls = c->calls;
     guint id = c->id;
+    gboolean conf = c->is_conf;
 
-    g_message("call %u ended (%s)", id, why == IMS_CALL_END_LOCAL ? "local" :
+    g_message("%s %u ended (%s)", conf ? "conference" : "call", id,
+              why == IMS_CALL_END_LOCAL ? "local" :
               why == IMS_CALL_END_REMOTE ? "remote" : "error");
+    merge_call_gone(calls, c);
+    if (conf)
+        calls->conf = NULL;
     calls->calls = g_list_remove(calls->calls, c);
     call_free(c);                     /* fails a request still in flight */
+    if (conf) {
+        /* the parties were the conference */
+        GList *l = calls->calls;
+
+        while (l) {
+            Call *p = l->data;
+
+            l = l->next;
+            if (party(p)) {
+                end_call(p, why == IMS_CALL_END_LOCAL ? IMS_CALL_END_LOCAL :
+                            IMS_CALL_END_REMOTE);
+                l = calls->calls;      /* the list changed */
+            }
+        }
+        changed(calls);
+        return;
+    }
     changed(calls);
     if (calls->disconnected)
         calls->disconnected(calls, id, why, calls->user_data);
@@ -485,7 +568,8 @@ static char *build_request(Call *c, const char *method, const char *ruri,
         g_string_append_printf(m, "Route: %s\r\n", route);
     g_string_append_printf(m, "From: %s\r\nTo: %s\r\nCall-ID: %s\r\nCSeq: %u %s\r\n",
                            c->from_hdr, c->to_hdr, c->call_id, cseq, method);
-    if (!strcmp(method, "INVITE") || !strcmp(method, "UPDATE")) {
+    if (!strcmp(method, "INVITE") || !strcmp(method, "UPDATE") ||
+        !strcmp(method, "REFER") || !strcmp(method, "SUBSCRIBE")) {
         g_autofree char *contact = ims_reg_contact(reg);
 
         g_string_append_printf(m, "Contact: %s\r\n", contact);
@@ -611,6 +695,351 @@ static gboolean send_reinvite(Call *c, gboolean hold)
     c->reinvite_hold = hold;
     g_message("call %u: %s", c->id, hold ? "holding" : "resuming");
     return TRUE;
+}
+
+/* --------------------------------------------------------- conference */
+
+static const char *local_tag(Call *c);
+
+struct _Merge {
+    guint pending;                     /* REFERs not answered yet */
+    gboolean failed;
+    GArray *ids;                       /* the calls being merged */
+    ImsCallsDoneFunc done;
+    gpointer user_data;
+};
+
+static void merge_finish(ImsCalls *calls, gboolean ok)
+{
+    Merge *m = calls->merge;
+
+    if (!m)
+        return;
+    calls->merge = NULL;
+    g_message("conference: %s", ok ? "merged" : "merge failed");
+    if (m->done)
+        m->done(calls, ok, m->user_data);
+    g_array_free(m->ids, TRUE);
+    g_free(m);
+}
+
+/* a call of the merge (or the focus) ended before it was through */
+static void merge_call_gone(ImsCalls *calls, Call *c)
+{
+    Merge *m = calls->merge;
+
+    if (!m)
+        return;
+    if (c->is_conf) {
+        merge_finish(calls, FALSE);
+        return;
+    }
+    for (guint i = 0; i < m->ids->len; i++)
+        if (g_array_index(m->ids, guint, i) == c->id && !party(c)) {
+            merge_finish(calls, FALSE);
+            return;
+        }
+}
+
+/* the URI part of a name-addr: <uri>;params or a bare uri */
+static char *addr_uri(const char *na)
+{
+    const char *lt = na ? strchr(na, '<') : NULL;
+
+    if (lt) {
+        const char *gt = strchr(lt, '>');
+
+        return gt ? g_strndup(lt + 1, gt - lt - 1) : NULL;
+    }
+    if (!na)
+        return NULL;
+    {
+        const char *semi = strchr(na, ';');
+
+        return semi ? g_strndup(na, semi - na) : g_strdup(na);
+    }
+}
+
+static char *tag_of(const char *na)
+{
+    const char *t = na ? strstr(na, ";tag=") : NULL;
+    const char *e;
+
+    if (!t)
+        return NULL;
+    t += 5;
+    e = t + strcspn(t, ";>, ");
+    return g_strndup(t, e - t);
+}
+
+/* a header value as a URI header (RFC 3261 19.1.1): unreserved stays */
+static void uri_escape(GString *out, const char *v)
+{
+    for (const char *p = v; *p; p++) {
+        if (g_ascii_isalnum(*p) || strchr("-_.!~*'()[]/:+$", *p))
+            g_string_append_c(out, *p);
+        else
+            g_string_append_printf(out, "%%%02X", (guchar)*p);
+    }
+}
+
+/* the digits of a number or a URI's user part, to match parties by */
+static char *digits_of(const char *s)
+{
+    GString *d = g_string_new(NULL);
+    const char *p = s;
+
+    if (!p)
+        return g_string_free(d, FALSE);
+    if (g_str_has_prefix(p, "sip:") || g_str_has_prefix(p, "tel:"))
+        p += 4;
+    else if (g_str_has_prefix(p, "sips:"))
+        p += 5;
+    for (; *p && *p != '@' && *p != ';'; p++)
+        if (g_ascii_isdigit(*p))
+            g_string_append_c(d, *p);
+    return g_string_free(d, FALSE);
+}
+
+/* the same subscriber: the national number, whatever the prefix */
+static gboolean same_number(const char *a, const char *b)
+{
+    g_autofree char *da = digits_of(a), *db = digits_of(b);
+    gsize la = strlen(da), lb = strlen(db);
+
+    if (la < 6 || lb < 6)
+        return la && !strcmp(da, db);
+    if (la >= 9 && lb >= 9)
+        return !strcmp(da + la - 9, db + lb - 9);
+    return !strcmp(da, db);
+}
+
+/* REFER the call into the focus, replacing its own dialog (RFC 4579 5.4,
+ * RFC 3891): Replaces carries the dialog as the far end sees it */
+static gboolean merge_refer(ImsCalls *calls, Call *p)
+{
+    Call *conf = calls->conf;
+    g_autofree char *remote_tag = tag_of(p->to_hdr);
+    g_autofree char *replaces = NULL, *extra = NULL;
+    GString *rt = g_string_new("Refer-To: <");
+
+    g_free(p->party_uri);
+    p->party_uri = addr_uri(p->to_hdr);
+    if (!conf || !p->party_uri || !remote_tag || !local_tag(p)) {
+        g_string_free(rt, TRUE);
+        return FALSE;
+    }
+    replaces = g_strdup_printf("%s;to-tag=%s;from-tag=%s", p->call_id, remote_tag,
+                               local_tag(p));
+    g_string_append_printf(rt, "%s?Replaces=", p->party_uri);
+    uri_escape(rt, replaces);
+    g_string_append_printf(rt, ">\r\nReferred-By: <%s>\r\n", ims_reg_public_uri(calls->reg));
+    extra = g_string_free(rt, FALSE);
+    if (!send_in_dialog(conf, "REFER", extra, NULL))
+        return FALSE;
+    p->refer_cseq = conf->local_cseq;
+    calls->merge->pending++;
+    g_message("conference: REFER call %u", p->id);
+    return TRUE;
+}
+
+/* the focus answered: subscribe to its conference-info, REFER the calls */
+static void conf_subscribe(Call *conf)
+{
+    ImsCalls *calls = conf->calls;
+    g_autofree char *tag = ims_random_token(6), *cid = ims_random_token(12);
+    g_autofree char *msg = NULL;
+    char *from = conf->from_hdr, *to = conf->to_hdr, *call_id = conf->call_id;
+    g_autofree char *sub_to = g_strdup_printf("<%s>", conf->remote_target);
+    GError *e = NULL;
+
+    conf->sub_call_id = g_strdup_printf("%s@%s", cid, ims_reg_vip(calls->reg));
+    conf->sub_from = g_strdup_printf("<%s>;tag=%s", ims_reg_public_uri(calls->reg), tag);
+    conf->from_hdr = conf->sub_from;
+    conf->to_hdr = sub_to;
+    conf->call_id = conf->sub_call_id;
+    msg = build_request(conf, "SUBSCRIBE", conf->remote_target, ++conf->sub_cseq, NULL,
+                        conf->route, "Event: conference\r\n"
+                        "Accept: application/conference-info+xml\r\nExpires: 3600\r\n", NULL);
+    conf->from_hdr = from;
+    conf->to_hdr = to;
+    conf->call_id = call_id;
+    if (!ims_reg_send(calls->reg, msg, &e)) {
+        g_warning("conference: SUBSCRIBE: %s", e->message);
+        g_error_free(e);
+    }
+}
+
+static void conf_up(Call *conf)
+{
+    ImsCalls *calls = conf->calls;
+    Merge *m = calls->merge;
+
+    conf_subscribe(conf);
+    if (!m)
+        return;
+    for (guint i = 0; i < m->ids->len; i++) {
+        Call *p = find_id(calls, g_array_index(m->ids, guint, i));
+
+        if (!p || !merge_refer(calls, p))
+            m->failed = TRUE;
+    }
+    if (!m->pending)
+        merge_finish(calls, FALSE);
+}
+
+/* the focus's answer to a REFER */
+static void refer_response(Call *conf, osip_message_t *msg)
+{
+    ImsCalls *calls = conf->calls;
+    guint32 cseq = (guint32)strtoul(msg->cseq->number, NULL, 10);
+    int code = msg->status_code;
+    Merge *m = calls->merge;
+    Call *p = NULL;
+
+    if (code < 200)
+        return;
+    for (GList *l = calls->calls; l && !p; l = l->next) {
+        Call *c = l->data;
+
+        if (!c->is_conf && c->refer_cseq == cseq)
+            p = c;
+    }
+    if (!p)
+        return;                         /* a party's removal, or done with */
+    if (code < 300) {
+        p->joining = TRUE;
+        p->state = conf->state;
+        g_message("conference: call %u joining", p->id);
+        changed(calls);
+    } else {
+        g_message("conference: REFER of call %u refused: %d", p->id, code);
+        p->refer_cseq = 0;
+        if (m)
+            m->failed = TRUE;
+    }
+    if (m && m->pending && !--m->pending)
+        merge_finish(calls, !m->failed);
+}
+
+/* the parties left in the conference, but this one */
+static guint parties_but(ImsCalls *calls, Call *but)
+{
+    guint n = 0;
+
+    for (GList *l = calls->calls; l; l = l->next) {
+        Call *c = l->data;
+
+        if (c != but && party(c))
+            n++;
+    }
+    return n;
+}
+
+/* no party left: end our dialog with the focus too */
+static void conf_end_if_empty(ImsCalls *calls)
+{
+    Call *conf = calls->conf;
+
+    if (!conf || parties_but(calls, NULL) || calls->merge)
+        return;
+    send_in_dialog(conf, "BYE", NULL, NULL);
+    end_call(conf, IMS_CALL_END_LOCAL);
+}
+
+typedef struct {
+    GPtrArray *gone;                   /* entities that left */
+    char *user;                        /* the <user> we are in */
+    gboolean user_deleted;
+    gboolean in_status;
+} ConfInfo;
+
+static void ci_start(GMarkupParseContext *ctx, const char *name, const char **attrs,
+                     const char **values, gpointer data, GError **error)
+{
+    ConfInfo *ci = data;
+    const char *local = strchr(name, ':') ? strchr(name, ':') + 1 : name;
+
+    (void)ctx; (void)error;
+    if (!strcmp(local, "user")) {
+        g_free(ci->user);
+        ci->user = NULL;
+        ci->user_deleted = FALSE;
+        for (int i = 0; attrs[i]; i++) {
+            if (!strcmp(attrs[i], "entity"))
+                ci->user = g_strdup(values[i]);
+            else if (!strcmp(attrs[i], "state") && !strcmp(values[i], "deleted"))
+                ci->user_deleted = TRUE;
+        }
+    } else if (!strcmp(local, "status")) {
+        ci->in_status = TRUE;
+    }
+}
+
+static void ci_text(GMarkupParseContext *ctx, const char *text, gsize len, gpointer data,
+                    GError **error)
+{
+    ConfInfo *ci = data;
+
+    (void)ctx; (void)error;
+    if (ci->in_status && ci->user) {
+        g_autofree char *t = g_strstrip(g_strndup(text, len));
+
+        if (!strcmp(t, "disconnected") || !strcmp(t, "deleted"))
+            ci->user_deleted = TRUE;
+    }
+}
+
+static void ci_end(GMarkupParseContext *ctx, const char *name, gpointer data,
+                   GError **error)
+{
+    ConfInfo *ci = data;
+    const char *local = strchr(name, ':') ? strchr(name, ':') + 1 : name;
+
+    (void)ctx; (void)error;
+    if (!strcmp(local, "status")) {
+        ci->in_status = FALSE;
+    } else if (!strcmp(local, "user")) {
+        if (ci->user && ci->user_deleted)
+            g_ptr_array_add(ci->gone, g_steal_pointer(&ci->user));
+        g_clear_pointer(&ci->user, g_free);
+        ci->user_deleted = FALSE;
+    }
+}
+
+/* conference-info (RFC 4575): the parties whose user went or whose
+ * endpoint is disconnected have left */
+static void conf_info(ImsCalls *calls, const char *xml)
+{
+    static const GMarkupParser parser = { ci_start, ci_end, ci_text, NULL, NULL };
+    ConfInfo ci = { g_ptr_array_new_with_free_func(g_free), NULL, FALSE, FALSE };
+    GMarkupParseContext *ctx = g_markup_parse_context_new(&parser, 0, &ci, NULL);
+    GError *e = NULL;
+
+    if (!g_markup_parse_context_parse(ctx, xml, -1, &e) ||
+        !g_markup_parse_context_end_parse(ctx, &e)) {
+        g_warning("conference-info: %s", e->message);
+        g_error_free(e);
+    }
+    g_markup_parse_context_free(ctx);
+    g_free(ci.user);
+    for (guint i = 0; i < ci.gone->len; i++) {
+        const char *who = g_ptr_array_index(ci.gone, i);
+        GList *l = calls->calls;
+
+        while (l) {
+            Call *p = l->data;
+
+            l = l->next;
+            if (party(p) && (same_number(who, p->party_uri) || same_number(who, p->number))) {
+                g_message("conference: call %u left", p->id);
+                end_call(p, IMS_CALL_END_REMOTE);
+                l = calls->calls;
+            }
+        }
+    }
+    g_ptr_array_free(ci.gone, TRUE);
+    conf_end_if_empty(calls);
 }
 
 /* ------------------------------------------------------- responses (UAS) */
@@ -846,6 +1275,8 @@ static void mo_response(Call *c, osip_message_t *msg)
          * the media pipeline is ready */
         set_state(c, IMS_CALL_ACTIVE);
         start_media(c);
+        if (c->is_conf && !c->sub_call_id)
+            conf_up(c);
         return;
     }
     if (code >= 300) {
@@ -873,7 +1304,7 @@ static void new_invite(ImsCalls *calls, osip_message_t *msg, ImsTpKind kind,
                 kind, peer, pport, lport);
         return;
     }
-    if (g_list_length(calls->calls) >= 2 || have_setup(calls)) {
+    if (call_groups(calls) >= 2 || have_setup(calls)) {
         respond(calls, msg, 486, tag, NULL, NULL, kind, peer, pport, lport);
         return;
     }
@@ -934,7 +1365,29 @@ static void in_dialog(Call *c, osip_message_t *msg, ImsTpKind kind,
     }
     if (!strcmp(m, "BYE")) {
         respond(calls, msg, 200, NULL, NULL, NULL, kind, peer, pport, lport);
+        if (!c->is_conf && calls->conf && (party(c) || c->refer_cseq)) {
+            /* replaced by its leg into the conference: the call goes on there */
+            c->joining = FALSE;
+            c->in_conf = TRUE;
+            c->state = calls->conf->state;
+            stop_media(c);
+            g_message("call %u: in the conference", c->id);
+            changed(calls);
+            return;
+        }
         end_call(c, IMS_CALL_END_REMOTE);
+        return;
+    }
+    if (!strcmp(m, "NOTIFY") && c->is_conf) {
+        g_autofree char *event = hdr(msg, "event", 0);
+
+        respond(calls, msg, 200, NULL, NULL, NULL, kind, peer, pport, lport);
+        if (event && g_str_has_prefix(g_strstrip(event), "conference")) {
+            g_autofree char *xml = body_of(msg);
+
+            if (xml)
+                conf_info(calls, xml);
+        }
         return;
     }
     if (!strcmp(m, "CANCEL")) {
@@ -993,6 +1446,12 @@ void ims_calls_sip(ImsReg *reg, void *message, ImsTpKind kind, const char *peer,
     osip_free(cid);
     if (MSG_IS_RESPONSE(msg)) {
         if (!c)
+            return;
+        if (c->is_conf && !g_strcmp0(msg->cseq->method, "REFER")) {
+            refer_response(c, msg);
+            return;
+        }
+        if (c->is_conf && !g_strcmp0(msg->cseq->method, "SUBSCRIBE"))
             return;
         if (!g_strcmp0(msg->cseq->method, "INVITE") &&
             (guint32)strtoul(msg->cseq->number, NULL, 10) != c->invite_cseq)
@@ -1057,6 +1516,8 @@ void ims_calls_free(ImsCalls *calls)
     ims_reg_set_sip_handler(calls->reg, NULL, NULL);
     if (calls->dtmf_timer)
         g_source_remove(calls->dtmf_timer);
+    calls->conf = NULL;
+    merge_finish(calls, FALSE);
     /* one by one: a request's failure can end another call */
     while (calls->calls) {
         Call *c = calls->calls->data;
@@ -1066,6 +1527,7 @@ void ims_calls_free(ImsCalls *calls)
     }
     g_string_free(calls->dtmf_queue, TRUE);
     g_free(calls->audiod_last);
+    g_free(calls->factory);
     g_free(calls);
 }
 
@@ -1147,7 +1609,7 @@ guint ims_calls_dial(ImsCalls *calls, const char *number, GError **error)
     }
     /* a second call: next to a held one, or after holding the active one */
     hold = find_state(calls, IMS_CALL_ACTIVE);
-    if (g_list_length(calls->calls) >= 2 || have_setup(calls) ||
+    if (call_groups(calls) >= 2 || have_setup(calls) || calls->merge ||
         (hold && (hold->reinvite_branch || !hold->confirmed))) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "no room for another call");
         return 0;
@@ -1249,6 +1711,24 @@ gboolean ims_calls_hangup(ImsCalls *calls, guint id, ImsCallHangup how, GError *
         end_call(c, IMS_CALL_END_LOCAL);
         return TRUE;
     }
+    if (party(c) && calls->conf) {
+        if (parties_but(calls, c)) {
+            /* out of the conference (RFC 4579 5.11), the rest stay */
+            g_autofree char *extra = g_strdup_printf("Refer-To: <%s;method=BYE>\r\n"
+                                                     "Referred-By: <%s>\r\n",
+                                                     c->party_uri,
+                                                     ims_reg_public_uri(calls->reg));
+
+            send_in_dialog(calls->conf, "REFER", extra, NULL);
+            end_call(c, IMS_CALL_END_LOCAL);
+        } else {
+            Call *conf = calls->conf;
+
+            send_in_dialog(conf, "BYE", NULL, NULL);
+            end_call(conf, IMS_CALL_END_LOCAL);
+        }
+        return TRUE;
+    }
     if (!c->incoming && !c->confirmed) {
         /* the call ends with the 487 to our INVITE, or a 2xx we then BYE */
         if (!c->cancelled)
@@ -1265,6 +1745,8 @@ gboolean ims_calls_hold(ImsCalls *calls, guint id, gboolean hold,
 {
     Call *c = find_id(calls, id);
 
+    if (c && party(c))
+        c = calls->conf;                /* the conference is held, not a party */
     if (!c || c->state != (hold ? IMS_CALL_ACTIVE : IMS_CALL_HELD) || !c->confirmed) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no %s call %u",
                     hold ? "active" : "held", id);
@@ -1366,7 +1848,15 @@ gboolean ims_calls_swap(ImsCalls *calls, gboolean hangup_active,
         return TRUE;
     }
     if (hangup_active) {
-        ims_calls_hangup(calls, a->id, IMS_CALL_HANGUP_TERMINATE, NULL);
+        if (party(a) && calls->conf) {
+            /* every active call: the whole conference */
+            Call *conf = calls->conf;
+
+            send_in_dialog(conf, "BYE", NULL, NULL);
+            end_call(conf, IMS_CALL_END_LOCAL);
+        } else {
+            ims_calls_hangup(calls, a->id, IMS_CALL_HANGUP_TERMINATE, NULL);
+        }
         swap_take(calls, sw);
         return TRUE;
     }
@@ -1375,6 +1865,154 @@ gboolean ims_calls_swap(ImsCalls *calls, gboolean hangup_active,
         return FALSE;
     }
     return TRUE;
+}
+
+/* the conference's own dialog: an INVITE to the factory */
+static gboolean merge_focus(ImsCalls *calls)
+{
+    ImsReg *reg = calls->reg;
+    g_autofree char *factory = calls->factory ? g_strdup(calls->factory) :
+        g_strdup_printf("sip:mmtel@conf-factory.%s", ims_reg_domain(reg));
+    g_autofree char *tag = ims_random_token(6), *cid = ims_random_token(12);
+    g_autofree char *sdp = NULL, *route = NULL, *extra = NULL, *msg = NULL;
+    GError *e = NULL;
+    Call *c = g_new0(Call, 1);
+
+    c->calls = calls;
+    c->id = free_id(calls);
+    c->is_conf = TRUE;
+    c->state = IMS_CALL_DIALING;
+    c->media = ims_media_new(ims_reg_vip(reg), &e);
+    if (!c->media) {
+        g_warning("conference: media: %s", e ? e->message : "?");
+        g_clear_error(&e);
+        call_free(c);
+        return FALSE;
+    }
+    c->call_id = g_strdup_printf("%s@%s", cid, ims_reg_vip(reg));
+    c->from_hdr = g_strdup_printf("<%s>;tag=%s", ims_reg_public_uri(reg), tag);
+    c->to_hdr = g_strdup_printf("<%s>", factory);
+    c->request_uri = g_strdup(factory);
+    c->remote_target = g_strdup(factory);
+    c->invite_branch = ims_random_token(8);
+    c->invite_cseq = c->local_cseq = 1;
+    c->sdp_id = (guint64)g_get_real_time();
+    sdp = ims_sdp_offer(ims_reg_vip(reg), ims_media_port(c->media), c->sdp_id, 0);
+    route = ims_reg_route(reg);
+    extra = g_strdup_printf("P-Preferred-Identity: <%s>\r\n"
+                            "Accept-Contact: *;+g.3gpp.icsi-ref=\"%s\"\r\n"
+                            "P-Preferred-Service: %s\r\n"
+                            "Supported: 100rel, replaces\r\n"
+                            "Allow: %s\r\n",
+                            ims_reg_public_uri(reg), MMTEL_ICSI, MMTEL_SERVICE,
+                            CALL_ALLOW);
+    msg = build_request(c, "INVITE", factory, c->invite_cseq, c->invite_branch, route,
+                        extra, sdp);
+    if (!ims_reg_send(reg, msg, &e)) {
+        g_warning("conference: INVITE: %s", e->message);
+        g_error_free(e);
+        call_free(c);
+        return FALSE;
+    }
+    calls->calls = g_list_append(calls->calls, c);
+    calls->conf = c;
+    g_message("conference: INVITE to %s", factory);
+    return TRUE;
+}
+
+static void merge_go(ImsCalls *calls);
+
+static void merge_step(ImsCalls *calls, gboolean ok, gpointer data)
+{
+    (void)data;
+    if (!calls->merge)
+        return;
+    if (!ok)
+        merge_finish(calls, FALSE);
+    else
+        merge_go(calls);
+}
+
+/* one step at a time: no call active but the conference, then the focus,
+ * then the REFERs */
+static void merge_go(ImsCalls *calls)
+{
+    Merge *m = calls->merge;
+    Call *conf = calls->conf;
+
+    for (guint i = 0; i < m->ids->len; i++) {
+        Call *c = find_id(calls, g_array_index(m->ids, guint, i));
+
+        if (!c) {
+            merge_finish(calls, FALSE);
+            return;
+        }
+        if (c->state == IMS_CALL_ACTIVE) {
+            if (!ims_calls_hold(calls, c->id, TRUE, merge_step, NULL, NULL))
+                merge_finish(calls, FALSE);
+            return;
+        }
+    }
+    if (!conf) {
+        if (!merge_focus(calls))
+            merge_finish(calls, FALSE);
+        return;                         /* conf_up() goes on */
+    }
+    if (conf->state == IMS_CALL_HELD) {
+        if (!ims_calls_hold(calls, conf->id, FALSE, merge_step, NULL, NULL))
+            merge_finish(calls, FALSE);
+        return;
+    }
+    if (conf->state != IMS_CALL_ACTIVE)
+        return;                         /* still being set up */
+    for (guint i = 0; i < m->ids->len; i++) {
+        Call *p = find_id(calls, g_array_index(m->ids, guint, i));
+
+        if (!merge_refer(calls, p))
+            m->failed = TRUE;
+    }
+    if (!m->pending)
+        merge_finish(calls, FALSE);
+}
+
+gboolean ims_calls_conference(ImsCalls *calls, ImsCallsDoneFunc done,
+                              gpointer user_data, GError **error)
+{
+    GArray *ids = g_array_new(FALSE, FALSE, sizeof(guint));
+
+    for (GList *l = calls->calls; l; l = l->next) {
+        Call *c = l->data;
+
+        if (c->is_conf || party(c))
+            continue;
+        if ((c->state != IMS_CALL_ACTIVE && c->state != IMS_CALL_HELD) || !c->confirmed ||
+            c->reinvite_branch) {
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "call %u is not ready", c->id);
+            g_array_free(ids, TRUE);
+            return FALSE;
+        }
+        g_array_append_val(ids, c->id);
+    }
+    if (calls->merge || (calls->conf && (calls->conf->reinvite_branch ||
+                                         (calls->conf->state != IMS_CALL_ACTIVE &&
+                                          calls->conf->state != IMS_CALL_HELD))) ||
+        ids->len != (calls->conf ? 1u : 2u)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no two calls to merge");
+        g_array_free(ids, TRUE);
+        return FALSE;
+    }
+    calls->merge = g_new0(Merge, 1);
+    calls->merge->ids = ids;
+    calls->merge->done = done;
+    calls->merge->user_data = user_data;
+    merge_go(calls);
+    return TRUE;
+}
+
+void ims_calls_set_conference_factory(ImsCalls *calls, const char *uri)
+{
+    g_free(calls->factory);
+    calls->factory = uri && *uri ? g_strdup(uri) : NULL;
 }
 
 void ims_calls_drop_all(ImsCalls *calls)
@@ -1444,13 +2082,15 @@ GVariant *ims_calls_list(ImsCalls *calls)
 {
     GVariantBuilder b;
 
-    g_variant_builder_init(&b, G_VARIANT_TYPE("a(usbss)"));
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a(usbssb)"));
     for (GList *l = calls->calls; l; l = l->next) {
         Call *c = l->data;
 
-        g_variant_builder_add(&b, "(usbss)", c->id, ims_call_state_name(c->state),
+        if (c->is_conf)
+            continue;
+        g_variant_builder_add(&b, "(usbssb)", c->id, ims_call_state_name(c->state),
                               c->incoming, c->number ? c->number : "",
-                              c->name ? c->name : "");
+                              c->name ? c->name : "", party(c));
     }
     return g_variant_builder_end(&b);
 }

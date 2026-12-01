@@ -36,8 +36,8 @@ static const char introspection[] =
     "    <method name='Hangup'><arg name='id' type='u' direction='in'/>"
     "      <arg name='how' type='s' direction='in'/></method>"
     "    <method name='SendTones'><arg name='tones' type='s' direction='in'/></method>"
-    "    <method name='GetCalls'><arg name='calls' type='a(usbss)' direction='out'/></method>"
-    "    <signal name='CallsChanged'><arg name='calls' type='a(usbss)'/></signal>"
+    "    <method name='GetCalls'><arg name='calls' type='a(usbssb)' direction='out'/></method>"
+    "    <signal name='CallsChanged'><arg name='calls' type='a(usbssb)'/></signal>"
     "    <signal name='Disconnected'><arg name='id' type='u'/>"
     "      <arg name='reason' type='s'/></signal>"
     "    <signal name='Ring'/>"
@@ -140,7 +140,7 @@ static void calls_method(GDBusConnection *c, const char *sender, const char *pat
             g_dbus_method_invocation_take_error(inv, e);
     } else if (!g_strcmp0(method, "GetCalls")) {
         g_dbus_method_invocation_return_value(inv,
-            g_variant_new("(@a(usbss))", ims_calls_list(d->calls)));
+            g_variant_new("(@a(usbssb))", ims_calls_list(d->calls)));
     } else {
         g_dbus_method_invocation_return_error(inv, G_DBUS_ERROR,
                                               G_DBUS_ERROR_UNKNOWN_METHOD, "%s", method);
@@ -160,7 +160,7 @@ static void emit_calls(Imsd *d, const char *signal, GVariant *args)
 
 static void calls_changed(ImsCalls *calls, gpointer data)
 {
-    emit_calls(data, "CallsChanged", g_variant_new("(@a(usbss))", ims_calls_list(calls)));
+    emit_calls(data, "CallsChanged", g_variant_new("(@a(usbssb))", ims_calls_list(calls)));
 }
 
 static void call_disconnected(ImsCalls *calls, guint id, ImsCallEnd why, gpointer data)
