@@ -245,6 +245,18 @@ gboolean ims_feature_on(gboolean by_default, gboolean on, gboolean off)
     return on || by_default;
 }
 
+gboolean ims_netreg_on_lte(GVariant *props)
+{
+    const char *status = NULL, *tech = NULL;
+
+    if (!props)
+        return FALSE;
+    g_variant_lookup(props, "Status", "&s", &status);
+    g_variant_lookup(props, "Technology", "&s", &tech);
+    return (!g_strcmp0(status, "registered") || !g_strcmp0(status, "roaming")) &&
+           !g_strcmp0(tech, "lte");
+}
+
 gboolean ims_cell_from_netreg(GVariant *props, ImsCell *cell)
 {
     const char *status = NULL, *tech = NULL, *mcc = NULL, *mnc = NULL;

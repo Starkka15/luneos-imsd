@@ -730,6 +730,46 @@ static void test_cell(void)
     }
 }
 
+/* on LTE by the registration and the technology alone: the A3's Samsung
+ * RIL leaves out the cell part of the time */
+static void test_on_lte(void)
+{
+    static const struct { const char *status, *tech; gboolean lte; } t[] = {
+        { "registered", "lte", TRUE },
+        { "roaming", "lte", TRUE },
+        { "registered", "umts", FALSE },
+        { "roaming", "gsm", FALSE },
+        { "searching", "lte", FALSE },
+        { "unregistered", "lte", FALSE },
+        { "denied", "lte", FALSE },
+    };
+    ImsCell cell;
+
+    for (gsize i = 0; i < G_N_ELEMENTS(t); i++) {
+        GVariant *p = netreg(t[i].status, t[i].tech, "16");
+
+        g_assert_cmpint(ims_netreg_on_lte(p), ==, t[i].lte);
+        g_variant_unref(p);
+    }
+    g_assert_false(ims_netreg_on_lte(NULL));
+    {
+        GVariant *bare = g_variant_ref_sink(g_variant_new_parsed(
+            "{'Status': <'registered'>, 'Technology': <'lte'>}"));
+        GVariant *notech = g_variant_ref_sink(g_variant_new_parsed(
+            "{'Status': <'registered'>}"));
+        GVariant *nostatus = g_variant_ref_sink(g_variant_new_parsed(
+            "{'Technology': <'lte'>}"));
+
+        g_assert_true(ims_netreg_on_lte(bare));
+        g_assert_false(ims_cell_from_netreg(bare, &cell));
+        g_assert_false(ims_netreg_on_lte(notech));
+        g_assert_false(ims_netreg_on_lte(nostatus));
+        g_variant_unref(bare);
+        g_variant_unref(notech);
+        g_variant_unref(nostatus);
+    }
+}
+
 static void test_pdn_find(void)
 {
     GVariant *ctxs = g_variant_ref_sink(g_variant_new_parsed(
@@ -813,6 +853,7 @@ int main(int argc, char **argv)
     g_test_add_func("/env/pani", test_pani);
     g_test_add_func("/env/rtnl", test_rtnl);
     g_test_add_func("/env/cell", test_cell);
+    g_test_add_func("/env/on-lte", test_on_lte);
     g_test_add_func("/env/pdn-find", test_pdn_find);
     g_test_add_func("/env/bearer-choose", test_bearer_choose);
     g_test_add_func("/env/feature-on", test_feature_on);

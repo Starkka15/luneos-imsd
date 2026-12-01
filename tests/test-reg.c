@@ -111,11 +111,17 @@ ImsTransport *ims_transport_new(const char *addr, guint16 port_c, guint16 port_s
 
 void ims_transport_free(ImsTransport *tp) { g_free(tp); }
 
+static gboolean udp_from_server;
+static guint16 udp_dport, reply_pport;
+static guint replies;
+
 gboolean ims_transport_send_udp(ImsTransport *tp, gboolean from_server,
                                 const char *dst, guint16 dport,
                                 const char *data, gsize len, GError **error)
 {
-    (void)tp; (void)from_server; (void)dst; (void)dport; (void)error;
+    (void)tp; (void)dst; (void)error;
+    udp_from_server = from_server;
+    udp_dport = dport;
     sends++;
     g_string_assign(last_sent, "");
     g_string_append_len(last_sent, data, (gssize)len);
@@ -136,8 +142,10 @@ gboolean ims_transport_reply(ImsTransport *tp, ImsTpKind kind, const char *peer,
                              guint16 peer_port, guint16 local_port,
                              const char *data, gsize len, GError **error)
 {
-    (void)tp; (void)kind; (void)peer; (void)peer_port; (void)local_port;
+    (void)tp; (void)kind; (void)peer; (void)local_port;
     (void)data; (void)len; (void)error;
+    replies++;
+    reply_pport = peer_port;
     return TRUE;
 }
 
@@ -645,6 +653,79 @@ static void test_switch_no_answer(void)
     teardown_reg(reg);
 }
 
+static void test_via_port(void)
+{
+    static const struct { const char *msg; guint16 port; } t[] = {
+        { "SIP/2.0 180 Ringing\r\nVia: SIP/2.0/UDP [2001:db8::66]:6000;branch=z9hG4bK1\r\n", 6000 },
+        { "SIP/2.0 180 Ringing\r\nVia: SIP/2.0/UDP 10.0.0.1:5064;branch=z9hG4bK1\r\n", 5064 },
+        { "SIP/2.0 180 Ringing\r\nv: SIP/2.0/UDP 10.0.0.1:5062\r\n", 5062 },
+        { "SIP/2.0 180 Ringing\r\nVIA:SIP/2.0/UDP pcscf.example:7;rport\r\n", 7 },
+        { "SIP/2.0 180 Ringing\r\nVia: SIP/2.0/UDP 10.0.0.1;branch=z9hG4bK1\r\n", 0 },
+        { "SIP/2.0 180 Ringing\r\nVia: SIP/2.0/UDP [2001:db8::66];branch=x\r\n", 0 },
+        { "SIP/2.0 180 Ringing\r\nVia: SIP/2.0/UDP 10.0.0.1:70000\r\n", 0 },
+        { "SIP/2.0 180 Ringing\r\nVia: SIP/2.0/UDP [2001:db8::66\r\n", 0 },
+        { "SIP/2.0 180 Ringing\r\nVia: garbage\r\n", 0 },
+        { "SIP/2.0 180 Ringing\r\nTo: <sip:a@b>\r\n\r\nVia: SIP/2.0/UDP 1.2.3.4:9\r\n", 0 },
+        /* the top one counts */
+        { "SIP/2.0 180 Ringing\r\nVia: SIP/2.0/UDP 10.0.0.1:1\r\nVia: SIP/2.0/UDP 10.0.0.2:2\r\n", 1 },
+    };
+
+    for (gsize i = 0; i < G_N_ELEMENTS(t); i++)
+        g_assert_cmpuint(ims_sip_via_port(t[i].msg), ==, t[i].port);
+}
+
+/* a request in on our protected server port from the P-CSCF's protected
+ * client port, its Via naming the P-CSCF's protected server port (Odido's
+ * Alcatel-Lucent): the response goes there from our protected client port;
+ * a Via naming the source port gets the answer back to the source */
+static void test_reply_to_via_port(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+    g_autofree char *contact = NULL;
+    const char *at, *colon;
+    guint16 us;
+    GError *e = NULL;
+    static const char to_ps[] = "SIP/2.0 180 Ringing\r\n"
+                                "Via: SIP/2.0/UDP 10.0.0.1:5064;branch=z9hG4bKa\r\n\r\n";
+    static const char to_pc[] = "SIP/2.0 180 Ringing\r\n"
+                                "Via: SIP/2.0/UDP 10.0.0.1:5062;branch=z9hG4bKa\r\n\r\n";
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, env);
+    contact = sent_header("Contact");
+    g_assert_nonnull(contact);
+    at = strstr(contact, "@");
+    g_assert_nonnull(at);
+    colon = strrchr(at, ':');
+    g_assert_nonnull(colon);
+    us = (guint16)strtoul(colon + 1, NULL, 10);
+    register_fully();
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+
+    replies = 0;
+    g_assert_true(ims_reg_reply(reg, IMS_TP_UDP, "10.0.0.1", 5062, us, to_ps, &e));
+    g_assert_no_error(e);
+    g_assert_cmpuint(replies, ==, 0);
+    g_assert_false(udp_from_server);
+    g_assert_cmpuint(udp_dport, ==, 5064);
+    /* the Via names the source: back where it came from */
+    g_assert_true(ims_reg_reply(reg, IMS_TP_UDP, "10.0.0.1", 5062, us, to_pc, &e));
+    g_assert_cmpuint(replies, ==, 1);
+    g_assert_cmpuint(reply_pport, ==, 5062);
+    /* over TCP the connection it came on, whatever the Via */
+    g_assert_true(ims_reg_reply(reg, IMS_TP_TCP, "10.0.0.1", 5062, us, to_ps, &e));
+    g_assert_cmpuint(replies, ==, 2);
+    /* not on our protected server port: as before */
+    g_assert_true(ims_reg_reply(reg, IMS_TP_UDP, "10.0.0.1", 5062, (guint16)(us - 1), to_ps,
+                                &e));
+    g_assert_cmpuint(replies, ==, 3);
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
 /* rejected: the retry comes at once, the rejections still count, and
  * after the second the registration waits for a new tunnel */
 static void test_usable_after_rejections(void)
@@ -714,6 +795,8 @@ int main(int argc, char **argv)
     g_test_add_func("/reg/usable-after-rejections", test_usable_after_rejections);
     g_test_add_func("/reg/usable-after-stop", test_usable_after_stop);
     g_test_add_func("/reg/register-ipv6", test_register_ipv6);
+    g_test_add_func("/reg/via-port", test_via_port);
+    g_test_add_func("/reg/reply-to-via-port", test_reply_to_via_port);
     g_test_add_func("/reg/switch-deregisters", test_switch_deregisters);
     g_test_add_func("/reg/switch-old-gone", test_switch_old_gone);
     g_test_add_func("/reg/switch-unregistered", test_switch_unregistered);

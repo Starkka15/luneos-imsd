@@ -23,6 +23,8 @@ static struct {
     char *addr4;                   /* an IPv4 address in Settings, or NULL */
     guint activations;             /* SetProperty Active true seen */
     guint rounds;                  /* GetContexts answered */
+    gboolean umts;                 /* registered on UMTS, not LTE */
+    gboolean no_cell;              /* LTE without LocationAreaCode/CellId */
 } ctx;
 
 static GThread *fake_thread;
@@ -99,9 +101,21 @@ static void fake_method(GDBusConnection *c, const char *sender, const char *path
     if (!g_strcmp0(iface, "org.ofono.Manager")) {
         r = g_variant_new_parsed("([(objectpath '/ril_0', {'Online': <true>})],)");
     } else if (!g_strcmp0(iface, "org.ofono.NetworkRegistration")) {
-        r = g_variant_new_parsed("({'Status': <'registered'>, 'Technology': <'lte'>,"
-                                 " 'MobileCountryCode': <'204'>, 'MobileNetworkCode': <'16'>,"
-                                 " 'LocationAreaCode': <uint16 1>, 'CellId': <uint32 2>},)");
+        if (ctx.umts)
+            r = g_variant_new_parsed("({'Status': <'registered'>, 'Technology': <'umts'>,"
+                                     " 'MobileCountryCode': <'204'>,"
+                                     " 'MobileNetworkCode': <'16'>},)");
+        else if (ctx.no_cell)
+            /* the A3's Samsung RIL, part of the time */
+            r = g_variant_new_parsed("({'Status': <'registered'>, 'Technology': <'lte'>,"
+                                     " 'MobileCountryCode': <'204'>,"
+                                     " 'MobileNetworkCode': <'16'>},)");
+        else
+            r = g_variant_new_parsed("({'Status': <'registered'>, 'Technology': <'lte'>,"
+                                     " 'MobileCountryCode': <'204'>,"
+                                     " 'MobileNetworkCode': <'16'>,"
+                                     " 'LocationAreaCode': <uint16 1>,"
+                                     " 'CellId': <uint32 2>},)");
     } else if (!g_strcmp0(iface, "org.ofono.ConnectionManager") &&
                !g_strcmp0(method, "GetProperties")) {
         r = g_variant_new_parsed("({'Attached': <true>},)");
@@ -179,6 +193,9 @@ static void set_ctx(gboolean active, const char *addr6, const char *proxy6, cons
     g_mutex_unlock(&lock);
 }
 
+/* pdn.c reads oFono every 60 s here (POLL_S), so whatever happens in a
+ * test happens on a signal */
+
 /* the context changed: oFono's PropertyChanged */
 static void ctx_changed(void)
 {
@@ -187,6 +204,24 @@ static void ctx_changed(void)
     g_dbus_connection_emit_signal(fake_conn, NULL, CTX, "org.ofono.ConnectionContext",
                                   "PropertyChanged",
                                   g_variant_new("(sv)", "Settings", g_variant_new("a{sv}", NULL)),
+                                  &error);
+    g_assert_no_error(error);
+    g_dbus_connection_flush_sync(fake_conn, NULL, &error);
+    g_assert_no_error(error);
+}
+
+static void set_netreg(gboolean umts, gboolean no_cell)
+{
+    GError *error = NULL;
+
+    g_mutex_lock(&lock);
+    ctx.umts = umts;
+    ctx.no_cell = no_cell;
+    g_mutex_unlock(&lock);
+    g_dbus_connection_emit_signal(fake_conn, NULL, "/ril_0", "org.ofono.NetworkRegistration",
+                                  "PropertyChanged",
+                                  g_variant_new("(sv)", "Technology",
+                                                g_variant_new_string(umts ? "umts" : "lte")),
                                   &error);
     g_assert_no_error(error);
     g_dbus_connection_flush_sync(fake_conn, NULL, &error);
@@ -263,6 +298,19 @@ void ims_netcfg_down(const ImsEnv *env)
 
 static guint changes;
 static ImsEnv *last;                /* as handed up, NULL if down */
+static guint cell_changes;
+static gboolean cell_known, cell_lte;   /* as last handed up */
+static ImsCell last_cell;
+
+static void cell_cb(ImsPdn *pdn, const ImsCell *cell, gpointer data)
+{
+    (void)pdn; (void)data;
+    cell_changes++;
+    cell_lte = cell != NULL;
+    cell_known = cell && cell->mcc[0];
+    if (cell)
+        last_cell = *cell;
+}
 
 static void changed(ImsPdn *pdn, const ImsEnv *env, gpointer data)
 {
@@ -311,16 +359,27 @@ static void settle(void)
     run_until(rounds_reach, n + 2);
 }
 
+/* the last round's answer acted on too: nothing more is asked after it */
+static void drain(void)
+{
+    gint64 end = g_get_monotonic_time() + (gint64)300 * 1000;
+
+    while (g_get_monotonic_time() < end)
+        g_main_context_iteration(NULL, FALSE) || (g_usleep(1000), TRUE);
+}
+
 static ImsPdn *start(const char *const *pcscf)
 {
     GDBusConnection *bus = client();
     ImsPdn *pdn;
 
-    changes = ups = downs = 0;
+    changes = ups = downs = cell_changes = 0;
+    cell_known = cell_lte = FALSE;
+    set_netreg(FALSE, FALSE);
     g_clear_pointer(&last, ims_env_free);
     g_free(dh.iface);
     memset(&dh, 0, sizeof(dh));
-    pdn = ims_pdn_new(bus, NULL, "ims", pcscf, changed, NULL, NULL);
+    pdn = ims_pdn_new(bus, NULL, "ims", pcscf, changed, cell_cb, NULL);
     g_object_unref(bus);
     return pdn;
 }
@@ -480,6 +539,112 @@ static void test_ipv4(void)
     stop(pdn);
 }
 
+/* LTE with no cell ids: the PDN comes up, the cell is handed up empty */
+static void test_no_cell_ids(void)
+{
+    ImsPdn *pdn;
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    set_netreg(FALSE, TRUE);
+    settle();
+    run_until(changes_reach, 1);
+    g_assert_nonnull(last);
+    g_assert_true(cell_lte);
+    g_assert_false(cell_known);
+    /* the cell later: handed up, the PDN as it was */
+    set_netreg(FALSE, FALSE);
+    settle();
+    g_assert_true(cell_known);
+    g_assert_cmpuint(last_cell.eci, ==, 2);
+    g_assert_cmpuint(changes, ==, 1);
+    stop(pdn);
+}
+
+static gboolean pdn_down(guint unused) { (void)unused; return last == NULL; }
+
+/* LTE leaves the registration for a moment: the PDN stays, and goes when
+ * the grace (1 s here) is over */
+static void test_flicker(void)
+{
+    ImsPdn *pdn;
+    gint64 t0;
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    set_netreg(TRUE, FALSE);
+    t0 = g_get_monotonic_time();
+    settle();
+    g_assert_false(cell_lte);
+    g_assert_nonnull(last);
+    g_assert_cmpuint(changes, ==, 1);
+    /* back on LTE within the grace: nothing happened */
+    set_netreg(FALSE, FALSE);
+    settle();
+    g_assert_nonnull(last);
+    g_assert_cmpuint(changes, ==, 1);
+    g_assert_cmpint(g_get_monotonic_time() - t0, <, G_USEC_PER_SEC);
+    /* gone for good: down once the grace is over */
+    set_netreg(TRUE, FALSE);
+    settle();
+    g_assert_nonnull(last);
+    g_usleep((gulong)1200 * 1000);
+    settle();
+    g_assert_null(last);
+    g_assert_cmpuint(changes, ==, 2);
+    stop(pdn);
+}
+
+/* a call on it: kept past the grace while the context is active, and let
+ * go when the calls are over */
+static void test_flicker_in_call(void)
+{
+    static const char *const found[] = { "2001:db8:0:3120::66", NULL };
+    ImsPdn *pdn;
+    gint64 t0;
+
+    /* the P-CSCF from DHCPv6: kept too, not asked for again */
+    set_ctx(TRUE, "2001:db8:1:2::3", NULL, NULL);
+    pdn = start(NULL);
+    run_until(queries_reach, 1);
+    dhcp6_answer(found);
+    run_until(changes_reach, 1);
+    ims_pdn_set_busy(pdn, TRUE);
+    set_netreg(TRUE, FALSE);
+    settle();
+    g_usleep((gulong)1200 * 1000);
+    settle();
+    g_assert_nonnull(last);
+    g_assert_cmpuint(changes, ==, 1);
+    g_assert_cmpuint(dh.queries, ==, 1);
+    drain();
+    g_assert_nonnull(last);
+    /* the calls over: down at once, not at the next poll */
+    t0 = g_get_monotonic_time();
+    ims_pdn_set_busy(pdn, FALSE);
+    run_until(pdn_down, 0);
+    g_assert_cmpint(g_get_monotonic_time() - t0, <, (gint64)3 * G_USEC_PER_SEC);
+    g_assert_cmpuint(changes, ==, 2);
+    stop(pdn);
+}
+
+/* the context deactivated, call or not: down at once */
+static void test_deactivated_in_call(void)
+{
+    ImsPdn *pdn;
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    ims_pdn_set_busy(pdn, TRUE);
+    set_netreg(TRUE, FALSE);
+    set_ctx(FALSE, NULL, NULL, NULL);
+    settle();
+    g_assert_null(last);
+    stop(pdn);
+}
+
 /* an inactive context is activated */
 static void test_activates(void)
 {
@@ -520,6 +685,10 @@ int main(int argc, char **argv)
     g_test_add_func("/pdn/dhcp6-freed", test_dhcp6_freed);
     g_test_add_func("/pdn/ipv4", test_ipv4);
     g_test_add_func("/pdn/activates", test_activates);
+    g_test_add_func("/pdn/no-cell-ids", test_no_cell_ids);
+    g_test_add_func("/pdn/flicker", test_flicker);
+    g_test_add_func("/pdn/flicker-in-call", test_flicker_in_call);
+    g_test_add_func("/pdn/deactivated-in-call", test_deactivated_in_call);
     r = g_test_run();
 
     g_main_loop_quit(fake_loop);

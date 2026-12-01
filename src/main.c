@@ -216,7 +216,12 @@ static void emit_calls(Imsd *d, const char *signal, GVariant *args)
 
 static void calls_changed(ImsCalls *calls, gpointer data)
 {
-    emit_calls(data, "CallsChanged", g_variant_new("(@a(usbssb))", ims_calls_list(calls)));
+    Imsd *d = data;
+    GVariant *list = ims_calls_list(calls);
+
+    /* a call keeps the LTE PDN through a flicker of the registration */
+    ims_pdn_set_busy(d->pdn, g_variant_n_children(list) > 0);
+    emit_calls(d, "CallsChanged", g_variant_new("(@a(usbssb))", list));
 }
 
 static void call_disconnected(ImsCalls *calls, guint id, ImsCallEnd why, gpointer data)

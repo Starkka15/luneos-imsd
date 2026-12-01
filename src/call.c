@@ -53,6 +53,7 @@ typedef struct {
 
     char *call_id;
     char *from_hdr;                  /* our side, with our tag */
+    char *invite_resp;               /* our last response to its INVITE (MT) */
     char *to_hdr;                    /* their side; tag once known */
     char *remote_target;
     char *route;                     /* the route set as one header value */
@@ -463,6 +464,7 @@ static void call_free(Call *c)
     g_free(c->name);
     g_free(c->call_id);
     g_free(c->from_hdr);
+    g_free(c->invite_resp);
     g_free(c->to_hdr);
     g_free(c->remote_target);
     g_free(c->route);
@@ -1324,6 +1326,20 @@ static const char *local_tag(Call *c)
     return t ? t + 5 : NULL;
 }
 
+/* the last response to the INVITE we received, as it was: for a
+ * retransmission of that INVITE too (RFC 3261 17.2.1) */
+static void resend_invite_resp(Call *c)
+{
+    GError *e = NULL;
+
+    if (c->invite_resp &&
+        !ims_reg_reply(c->calls->reg, c->kind, c->peer, c->peer_port, c->local_port,
+                       c->invite_resp, &e)) {
+        g_warning("call %u: responding: %s", c->id, e->message);
+        g_error_free(e);
+    }
+}
+
 /* 18x/2xx to the INVITE we received */
 static void invite_response(Call *c, int code, const char *sdp)
 {
@@ -1342,8 +1358,9 @@ static void invite_response(Call *c, int code, const char *sdp)
 
         g_string_append_printf(extra, "P-Access-Network-Info: %s\r\n", pani);
     }
-    respond(c->calls, c->invite, code, local_tag(c), extra->str, sdp, c->kind,
-            c->peer, c->peer_port, c->local_port);
+    g_free(c->invite_resp);
+    c->invite_resp = build_response(c->invite, code, local_tag(c), extra->str, sdp);
+    resend_invite_resp(c);
     g_string_free(extra, TRUE);
 }
 
@@ -1621,6 +1638,16 @@ static void in_dialog(Call *c, osip_message_t *msg, ImsTpKind kind,
     }
     if (!strcmp(m, "PRACK")) {
         respond(calls, msg, 200, NULL, NULL, NULL, kind, peer, pport, lport);
+        return;
+    }
+    if (c->incoming && !strcmp(m, "INVITE") && c->invite && c->invite->cseq &&
+        !g_strcmp0(msg->cseq->number, c->invite->cseq->number)) {
+        /* the INVITE again (a UDP retransmission): what we last said,
+         * not a 200 to it as if it were a re-INVITE */
+        if (c->invite_resp)
+            resend_invite_resp(c);
+        else
+            respond(calls, msg, 100, NULL, NULL, NULL, kind, peer, pport, lport);
         return;
     }
     if (!strcmp(m, "UPDATE") || !strcmp(m, "INVITE")) {

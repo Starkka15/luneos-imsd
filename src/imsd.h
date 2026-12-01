@@ -98,8 +98,12 @@ typedef struct {
 /* P-Access-Network-Info's value (TS 24.229 7.2A.4): IEEE-802.11 over the
  * ePDG, 3GPP-E-UTRAN-FDD with the cell (if known) over LTE */
 char *ims_pani(ImsBearer bearer, const ImsCell *cell);
-/* oFono's NetworkRegistration properties: the cell, if registered on LTE
- * (LocationAreaCode is the TAC there) */
+/* oFono's NetworkRegistration properties: registered (or roaming) on
+ * LTE, whatever else is known */
+gboolean ims_netreg_on_lte(GVariant *props);
+/* the same: the cell, if registered on LTE and oFono gives all of it
+ * (LocationAreaCode is the TAC there; a Samsung RIL leaves the cell out
+ * part of the time) */
 gboolean ims_cell_from_netreg(GVariant *props, ImsCell *cell);
 /* ConnectionManager.GetContexts' a(oa{sv}): the first context of Type
  * "ims", with whether it is active and its Settings and IPv6.Settings
@@ -145,6 +149,9 @@ ImsPdn *ims_pdn_new(GDBusConnection *bus, const char *modem, const char *apn,
                     const char *const *pcscf, ImsPdnFunc changed,
                     ImsPdnCellFunc cell_changed, gpointer user_data);
 void ims_pdn_free(ImsPdn *pdn);
+/* calls are up over the PDN: while the context stays active it is kept,
+ * whatever the registration with the network says for a moment */
+void ims_pdn_set_busy(ImsPdn *pdn, gboolean busy);
 
 /* The SIM, from oFono */
 typedef struct {
@@ -349,6 +356,8 @@ gboolean ims_reg_send(ImsReg *reg, const char *msg, GError **error);
 /* the same with a body that may hold NULs */
 gboolean ims_reg_send_len(ImsReg *reg, const char *msg, gsize len, GError **error);
 /* a response the way its request came */
+/* the port of a SIP message's top Via sent-by, 0 if none is given */
+guint16 ims_sip_via_port(const char *msg);
 gboolean ims_reg_reply(ImsReg *reg, ImsTpKind kind, const char *peer,
                        guint16 pport, guint16 lport, const char *msg,
                        GError **error);

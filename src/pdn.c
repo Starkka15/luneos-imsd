@@ -23,9 +23,18 @@
 #include <string.h>
 
 #define OFONO "org.ofono"
+#ifndef POLL_S
 #define POLL_S 5
+#endif
 #define CALL_MS 10000
 #define DHCP6_RETRY_S 300
+/* LTE gone from oFono's registration while the context is still active:
+ * kept this long (for good with a call on it), as the registration
+ * flickers when the RIL restarts or reselects; the context's Active
+ * false takes it down at once */
+#ifndef LTE_GRACE_S
+#define LTE_GRACE_S 10
+#endif
 
 struct _ImsPdn {
     GDBusConnection *bus;
@@ -43,6 +52,8 @@ struct _ImsPdn {
     gboolean added;                   /* AddContext tried */
     /* this round */
     gboolean on_lte;
+    gint64 lte_lost;                  /* when on_lte went, 0 while on LTE */
+    gboolean in_call;                 /* calls on it */
     gboolean attached;
     ImsCell cell;
     ImsEnv *env;                      /* handed up, interface set up */
@@ -233,10 +244,17 @@ static void got_contexts(GObject *src, GAsyncResult *res, gpointer data)
     GError *e = NULL;
     ImsEnv *env = NULL;
 
+    gboolean usable;
+
     if (gone)
         return;
     if (v)
         g_variant_unref(v);
+    /* the PDN in use stays while its context is active through a short
+     * loss of LTE, or a long one with calls on it */
+    usable = pdn->on_lte ||
+             (pdn->env && (pdn->in_call || g_get_monotonic_time() - pdn->lte_lost <
+                                            (gint64)LTE_GRACE_S * G_USEC_PER_SEC));
     if (!ims_pdn_find(list, &path, &active, &settings, &settings6)) {
         if (list && !pdn->added) {
             pdn->added = TRUE;
@@ -248,7 +266,7 @@ static void got_contexts(GObject *src, GAsyncResult *res, gpointer data)
         call(pdn, path, "org.ofono.ConnectionContext", "SetProperty",
              g_variant_new("(sv)", "Active", g_variant_new_boolean(TRUE)), NULL,
              set_done);
-    } else if (active && pdn->on_lte) {
+    } else if (active && usable) {
         g_autofree char *key = pdn6_key(settings6);
         g_auto(GStrv) fallback = NULL;
 
@@ -267,7 +285,7 @@ static void got_contexts(GObject *src, GAsyncResult *res, gpointer data)
         }
         g_clear_error(&e);
     }
-    if (!active || !pdn->on_lte)
+    if (!active || !usable)
         dhcp6_reset(pdn);
     if (settings)
         g_variant_unref(settings);
@@ -308,8 +326,17 @@ static void got_netreg(GObject *src, GAsyncResult *res, gpointer data)
         return;
     if (v)
         g_variant_unref(v);
-    lte = ims_cell_from_netreg(props, &cell);
+    lte = ims_netreg_on_lte(props);
+    /* the cell only for PANI: without it, PANI is the bare access type */
+    if (!ims_cell_from_netreg(props, &cell))
+        memset(&cell, 0, sizeof(cell));
     if (lte != pdn->on_lte || (lte && memcmp(&cell, &pdn->cell, sizeof(cell)))) {
+        if (pdn->on_lte && !lte) {
+            pdn->lte_lost = g_get_monotonic_time();
+            if (pdn->env)
+                g_message("LTE gone from the registration; the IMS PDN is kept %s",
+                          pdn->in_call ? "while calls are up" : "for a while");
+        }
         pdn->on_lte = lte;
         pdn->cell = cell;
         if (pdn->cell_changed)
@@ -413,6 +440,16 @@ ImsPdn *ims_pdn_new(GDBusConnection *bus, const char *modem, const char *apn,
     pdn->poll = g_timeout_add_seconds(POLL_S, poll_cb, pdn);
     refresh(pdn);
     return pdn;
+}
+
+void ims_pdn_set_busy(ImsPdn *pdn, gboolean busy)
+{
+    if (!pdn || pdn->in_call == busy)
+        return;
+    pdn->in_call = busy;
+    /* calls over: a PDN kept for them may have to go */
+    if (!busy)
+        refresh(pdn);
 }
 
 /* the interface is put back; the context is left as it is */

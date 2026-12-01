@@ -107,6 +107,7 @@ test('net', test_net)
 # the LTE IMS PDN against a fake oFono (needs dbus-daemon), DHCPv6 and
 # the interface set-up faked
 test_pdn = executable('test-pdn', 'tests/test-pdn.c', 'src/pdn.c',
+  c_args : ['-DLTE_GRACE_S=1', '-DPOLL_S=60'],
   link_with : core, dependencies : [glib, gio],
   include_directories : include_directories('src'))
 test('pdn', test_pdn)

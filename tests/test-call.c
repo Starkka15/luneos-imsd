@@ -293,6 +293,39 @@ static void test_incoming_answer_reported_before_media(void)
     teardown(calls);
 }
 
+/* the INVITE again over UDP (the P-CSCF heard nothing from us): it gets
+ * our last response again, never a 200 as if it were a re-INVITE; after
+ * the answer, the 200 again */
+static void test_incoming_retransmission(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *offer = sdp(30000, "sendrecv");
+    g_autofree char *invite = g_strdup_printf(
+        "INVITE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bKre1\r\n"
+        "From: <sip:+31611111111@ims.example.org>;tag=far\r\n"
+        "To: <sip:me@ims.example.org>\r\nCall-ID: re1@far\r\nCSeq: 7 INVITE\r\n"
+        "Contact: <sip:far@10.0.0.1:5060>\r\nContent-Type: application/sdp\r\n"
+        "Content-Length: %zu\r\n\r\n%s", strlen(offer), offer);
+    g_autofree char *ringing = NULL, *ok = NULL;
+    guint n;
+
+    feed(invite);
+    ringing = g_strdup(last_sent());
+    g_assert_true(g_str_has_prefix(ringing, "SIP/2.0 180 "));
+    n = sent->len;
+    feed(invite);
+    g_assert_cmpuint(sent->len, ==, n + 1);
+    g_assert_cmpstr(last_sent(), ==, ringing);
+    g_assert_true(ims_calls_answer(calls, 1, NULL));
+    ok = g_strdup(last_sent());
+    g_assert_true(g_str_has_prefix(ok, "SIP/2.0 200 "));
+    g_assert_nonnull(strstr(ok, ";tag="));
+    feed(invite);
+    g_assert_cmpstr(last_sent(), ==, ok);
+    teardown(calls);
+}
+
 /* the far end holds the call: a re-INVITE with sendonly is answered
  * recvonly (RFC 3264 6.1), and the unchanged media keeps running */
 static void test_remote_hold_answered_recvonly(void)
@@ -1523,6 +1556,7 @@ int main(int argc, char **argv)
     g_test_add_func("/call/answer-reported-before-media", test_answer_reported_before_media);
     g_test_add_func("/call/incoming-answer-reported-before-media",
                     test_incoming_answer_reported_before_media);
+    g_test_add_func("/call/incoming-retransmission", test_incoming_retransmission);
     g_test_add_func("/call/remote-hold-answered-recvonly", test_remote_hold_answered_recvonly);
     g_test_add_func("/call/remote-hold-session-level", test_remote_hold_session_level);
     g_test_add_func("/call/remote-hold-reported", test_remote_hold_reported);

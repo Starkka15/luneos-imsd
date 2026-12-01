@@ -1044,15 +1044,66 @@ gboolean ims_reg_send(ImsReg *reg, const char *msg, GError **error)
     return ims_reg_send_len(reg, msg, strlen(msg), error);
 }
 
+guint16 ims_sip_via_port(const char *msg)
+{
+    const char *p = msg;
+
+    /* the first Via (or v) header line */
+    while (p && *p) {
+        const char *eol = strchr(p, '\n');
+
+        if (p != msg && (*p == '\r' || *p == '\n'))
+            break;                      /* the end of the headers */
+        if (!g_ascii_strncasecmp(p, "via:", 4) || !g_ascii_strncasecmp(p, "v:", 2)) {
+            const char *v = strchr(p, ':') + 1, *host, *end;
+            guint64 port = 0;
+
+            /* SIP/2.0/UDP sent-by */
+            v += strspn(v, " \t");
+            host = strpbrk(v, " \t");
+            if (!host || (eol && host > eol))
+                return 0;
+            host += strspn(host, " \t");
+            if (*host == '[') {
+                end = strchr(host, ']');
+                if (!end || (eol && end > eol))
+                    return 0;
+                end++;
+            } else {
+                end = host + strcspn(host, ":;, \t\r\n");
+            }
+            if (*end != ':')
+                return 0;               /* no port: 5060, but not ours to guess */
+            end++;
+            while (g_ascii_isdigit(*end) && port <= 65535)
+                port = port * 10 + (guint64)(*end++ - '0');
+            return port && port <= 65535 ? (guint16)port : 0;
+        }
+        p = eol ? eol + 1 : NULL;
+    }
+    return 0;
+}
+
 gboolean ims_reg_reply(ImsReg *reg, ImsTpKind kind, const char *peer,
                        guint16 pport, guint16 lport, const char *msg,
                        GError **error)
 {
+    guint16 via;
+
     if (!reg->tp) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED, "no transport");
         return FALSE;
     }
     ims_log_redacted(">> ", msg);
+    /* UDP: to the top Via's sent-by port (RFC 3261 18.2.2). A P-CSCF that
+     * sends from its protected client port may name its protected server
+     * port there (Odido's Alcatel-Lucent does), and answers to our
+     * server port's responses only there: that is the client SA pair's,
+     * so from our protected client port */
+    via = kind == IMS_TP_UDP ? ims_sip_via_port(msg) : 0;
+    if (via && via != pport && reg->sa && lport == reg->port_us &&
+        via == reg->chosen.port_s)
+        return ims_transport_send_udp(reg->tp, FALSE, peer, via, msg, strlen(msg), error);
     return ims_transport_reply(reg->tp, kind, peer, pport, lport, msg,
                                strlen(msg), error);
 }
