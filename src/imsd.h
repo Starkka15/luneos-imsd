@@ -205,10 +205,17 @@ typedef enum {
 const char *ims_bearer_name(ImsBearer bearer);
 ImsBearer ims_reg_bearer(ImsReg *reg);
 void ims_reg_set_voice(ImsReg *reg, gboolean voice);
+void ims_reg_set_sms(ImsReg *reg, gboolean sms);
+const char *ims_reg_modem(ImsReg *reg);
+gboolean ims_reg_sms(ImsReg *reg);
+/* the handler set now, for a module that takes what is its own first */
+ImsRegSipFunc ims_reg_sip_handler(ImsReg *reg, gpointer *data);
 gboolean ims_reg_voice(ImsReg *reg);
 void ims_reg_set_sip_handler(ImsReg *reg, ImsRegSipFunc cb, gpointer data);
 /* a new request over the protected TCP connection to the P-CSCF */
 gboolean ims_reg_send(ImsReg *reg, const char *msg, GError **error);
+/* the same with a body that may hold NULs */
+gboolean ims_reg_send_len(ImsReg *reg, const char *msg, gsize len, GError **error);
 /* a response the way its request came */
 gboolean ims_reg_reply(ImsReg *reg, ImsTpKind kind, const char *peer,
                        guint16 pport, guint16 lport, const char *msg,
@@ -359,6 +366,43 @@ GBytes *ims_rp_ack_ms(guint8 mr);
 GBytes *ims_rp_error_ms(guint8 mr, guint8 cause);
 gboolean ims_rp_parse(const guint8 *data, gsize len, ImsRp *out, GError **error);
 void ims_rp_clear(ImsRp *rp);
+
+/* SMS over IP: sending and receiving, over the registration */
+typedef struct _ImsSms ImsSms;
+/* a message or a status report in: pdu is the SC address (length first,
+ * 0 for none) then the TPDU, as oFono takes it; acknowledge the token */
+typedef void (*ImsSmsPduFunc)(ImsSms *sms, guint token, const guint8 *pdu, gsize len,
+                              gpointer user_data);
+typedef enum {
+    IMS_SMS_SENT,                     /* the SC's RP-ACK */
+    IMS_SMS_RP_ERROR,                 /* the SC's RP-ERROR: final */
+    IMS_SMS_SIP_REFUSED,              /* the MESSAGE refused: CS may do */
+    IMS_SMS_TIMEOUT,                  /* no RP-ACK in time */
+    IMS_SMS_DROPPED                   /* the registration went */
+} ImsSmsResult;
+
+/* an SMS-SUBMIT's fate; tp_mr is its TP-MR */
+typedef void (*ImsSmsSentFunc)(ImsSms *sms, ImsSmsResult result, guint8 tp_mr,
+                               gpointer user_data);
+
+/* takes the MESSAGEs from the registration's SIP handler, passing the rest
+ * on to the one set before (calls); adds +g.3gpp.smsip to the REGISTER */
+ImsSms *ims_sms_new(ImsReg *reg, ImsSmsPduFunc incoming, ImsSmsPduFunc report,
+                    gpointer user_data);
+/* before the calls module is freed */
+void ims_sms_free(ImsSms *sms);
+/* the SC's PSI (TS 24.341 5.3.1.2); without one the SC number's SIP URI */
+void ims_sms_set_psi(ImsSms *sms, const char *psi);
+/* how long to wait for the SC's RP-ACK (default 40 s) */
+void ims_sms_set_timeout(ImsSms *sms, guint ms);
+/* smsc: "+E.164"; tpdu an SMS-SUBMIT, whose TP-MR is set here; done once
+ * the SC's RP-ACK or RP-ERROR is in, the MESSAGE refused or 40 s pass */
+gboolean ims_sms_send(ImsSms *sms, const char *smsc, const guint8 *tpdu, gsize len,
+                      ImsSmsSentFunc done, gpointer user_data, GError **error);
+/* RP-ACK (ok) or RP-ERROR for an incoming message or report */
+gboolean ims_sms_ack(ImsSms *sms, guint token, gboolean ok, GError **error);
+/* the registration is gone: sends in flight fail */
+void ims_sms_drop_all(ImsSms *sms);
 
 /* audiod: the call mode for calls whose audio is on the host */
 void ims_audiod_init(GMainContext *ctx);

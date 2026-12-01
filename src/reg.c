@@ -80,6 +80,7 @@ struct _ImsReg {
     gpointer stop_data;
 
     gboolean voice;                   /* advertise MMTel: calls come here */
+    gboolean sms;                     /* advertise SMS over IP (TS 24.341) */
     ImsRegSipFunc sip_cb;             /* everything that is not REGISTER */
     gpointer sip_data;
 };
@@ -256,7 +257,9 @@ static char *build_register(ImsReg *reg, const char *transport,
     if (reg->instance)
         g_string_append_printf(m, ";+sip.instance=\"<%s>\"", reg->instance);
     /* MMTel only with voice on: without it the network keeps calls on the
-     * CS side. No +g.3gpp.smsip: SMS is not handled here. */
+     * CS side; likewise SMS over IP (TS 24.341 5.3.1.1) only with it on */
+    if (reg->sms)
+        g_string_append(m, ";+g.3gpp.smsip");
     if (reg->voice)
         g_string_append(m, ";+g.3gpp.icsi-ref=\"" MMTEL_ICSI "\";audio");
     g_string_append(m, "\r\n");
@@ -906,13 +909,36 @@ gboolean ims_reg_voice(ImsReg *reg)
     return reg->voice;
 }
 
+/* the oFono modem: as given, else the one the SIM was read from */
+const char *ims_reg_modem(ImsReg *reg)
+{
+    return reg->sim ? reg->sim->modem : reg->modem;
+}
+
+void ims_reg_set_sms(ImsReg *reg, gboolean sms)
+{
+    reg->sms = sms;
+}
+
+gboolean ims_reg_sms(ImsReg *reg)
+{
+    return reg->sms;
+}
+
+ImsRegSipFunc ims_reg_sip_handler(ImsReg *reg, gpointer *data)
+{
+    *data = reg->sip_data;
+    return reg->sip_cb;
+}
+
 void ims_reg_set_sip_handler(ImsReg *reg, ImsRegSipFunc cb, gpointer data)
 {
     reg->sip_cb = cb;
     reg->sip_data = data;
 }
 
-gboolean ims_reg_send(ImsReg *reg, const char *msg, GError **error)
+/* the log gets the text up to a binary body's first NUL */
+gboolean ims_reg_send_len(ImsReg *reg, const char *msg, gsize len, GError **error)
 {
     if (reg->state != IMS_REG_REGISTERED || !reg->sa || !reg->tp) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED, "not registered");
@@ -920,7 +946,12 @@ gboolean ims_reg_send(ImsReg *reg, const char *msg, GError **error)
     }
     ims_log_redacted(">> ", msg);
     return ims_transport_send_tcp(reg->tp, pcscf(reg), reg->chosen.port_s, msg,
-                                  strlen(msg), error);
+                                  len, error);
+}
+
+gboolean ims_reg_send(ImsReg *reg, const char *msg, GError **error)
+{
+    return ims_reg_send_len(reg, msg, strlen(msg), error);
 }
 
 gboolean ims_reg_reply(ImsReg *reg, ImsTpKind kind, const char *peer,

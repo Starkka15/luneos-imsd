@@ -18,6 +18,7 @@
 #define OBJ_PATH "/org/webosports/Ims"
 #define IFACE "org.webosports.Ims.Registration"
 #define CALLS_IFACE "org.webosports.Ims.Calls"
+#define SMS_IFACE "org.webosports.Ims.Sms"
 #define ENV_POLL_S 5
 
 static const char introspection[] =
@@ -46,6 +47,17 @@ static const char introspection[] =
     "      <arg name='reason' type='s'/></signal>"
     "    <signal name='Ring'/>"
     "  </interface>"
+    "  <interface name='" SMS_IFACE "'>"
+    "    <method name='SendSms'><arg name='smsc' type='s' direction='in'/>"
+    "      <arg name='tpdu' type='ay' direction='in'/>"
+    "      <arg name='tp_mr' type='y' direction='out'/></method>"
+    "    <method name='AckSms'><arg name='token' type='u' direction='in'/>"
+    "      <arg name='ok' type='b' direction='in'/></method>"
+    "    <signal name='IncomingSms'><arg name='token' type='u'/>"
+    "      <arg name='pdu' type='ay'/></signal>"
+    "    <signal name='StatusReport'><arg name='token' type='u'/>"
+    "      <arg name='pdu' type='ay'/></signal>"
+    "  </interface>"
     "</node>";
 
 typedef struct {
@@ -54,6 +66,8 @@ typedef struct {
     ImsReg *reg;
     ImsCalls *calls;
     guint calls_obj;
+    ImsSms *sms;
+    guint sms_obj;
     char *env_path;
     ImsEnv *env;
     guint reg_obj;
@@ -211,6 +225,134 @@ static void call_ring(ImsCalls *calls, gpointer data)
     emit_calls(data, "Ring", NULL);
 }
 
+/* ------------------------------------------------------------- SMS */
+
+typedef struct {
+    Imsd *d;
+    GDBusMethodInvocation *inv;
+    GBytes *tpdu;
+} SmsSend;
+
+static void sms_sent(ImsSms *sms, ImsSmsResult result, guint8 tp_mr, gpointer data)
+{
+    GDBusMethodInvocation *inv = data;
+
+    (void)sms;
+    switch (result) {
+    case IMS_SMS_SENT:
+        g_dbus_method_invocation_return_value(inv, g_variant_new("(y)", tp_mr));
+        break;
+    case IMS_SMS_RP_ERROR:
+        g_dbus_method_invocation_return_error(inv, G_IO_ERROR, G_IO_ERROR_FAILED,
+                                              "the SC refused it");
+        break;
+    case IMS_SMS_SIP_REFUSED:
+        g_dbus_method_invocation_return_error(inv, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                                              "the network refused SMS over IP");
+        break;
+    case IMS_SMS_TIMEOUT:
+        g_dbus_method_invocation_return_error(inv, G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+                                              "no answer from the SC");
+        break;
+    case IMS_SMS_DROPPED:
+        g_dbus_method_invocation_return_error(inv, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
+                                              "IMS registration lost");
+        break;
+    }
+}
+
+static void sms_send_now(SmsSend *s, const char *smsc)
+{
+    GError *e = NULL;
+    gsize len = 0;
+    const guint8 *tpdu = g_bytes_get_data(s->tpdu, &len);
+
+    if (!s->d->sms || !smsc || !*smsc)
+        g_dbus_method_invocation_return_error(s->inv, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
+                                              smsc && *smsc ? "no SMS over IP" :
+                                              "no service centre address");
+    else if (!ims_sms_send(s->d->sms, smsc, tpdu, len, sms_sent, s->inv, &e))
+        g_dbus_method_invocation_take_error(s->inv, e);
+    g_bytes_unref(s->tpdu);
+    g_free(s);
+}
+
+/* no SC from the caller: the one oFono has (MessageManager) */
+static void got_sc(GObject *src, GAsyncResult *res, gpointer data)
+{
+    SmsSend *s = data;
+    g_autoptr(GVariant) r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, NULL);
+    g_autoptr(GVariant) props = r ? g_variant_get_child_value(r, 0) : NULL;
+    const char *sc = NULL;
+
+    if (props)
+        g_variant_lookup(props, "ServiceCenterAddress", "&s", &sc);
+    sms_send_now(s, sc);
+}
+
+static void sms_method(GDBusConnection *c, const char *sender, const char *path,
+                       const char *iface, const char *method, GVariant *params,
+                       GDBusMethodInvocation *inv, gpointer data)
+{
+    Imsd *d = data;
+    GError *e = NULL;
+
+    (void)c; (void)sender; (void)path; (void)iface;
+    if (!g_strcmp0(method, "SendSms")) {
+        const char *smsc, *modem = ims_reg_modem(d->reg);
+        g_autoptr(GVariant) tpdu = NULL;
+        SmsSend *s = g_new0(SmsSend, 1);
+
+        g_variant_get(params, "(&s@ay)", &smsc, &tpdu);
+        s->d = d;
+        s->inv = inv;
+        s->tpdu = g_variant_get_data_as_bytes(tpdu);
+        if (*smsc || !modem)
+            sms_send_now(s, smsc);
+        else
+            g_dbus_connection_call(d->bus, "org.ofono", modem, "org.ofono.MessageManager",
+                                   "GetProperties", NULL, G_VARIANT_TYPE("(a{sv})"),
+                                   G_DBUS_CALL_FLAGS_NONE, 5000, NULL, got_sc, s);
+    } else if (!g_strcmp0(method, "AckSms")) {
+        guint token;
+        gboolean ok;
+
+        g_variant_get(params, "(ub)", &token, &ok);
+        if (ims_sms_ack(d->sms, token, ok, &e))
+            g_dbus_method_invocation_return_value(inv, NULL);
+        else
+            g_dbus_method_invocation_take_error(inv, e);
+    } else {
+        g_dbus_method_invocation_return_error(inv, G_DBUS_ERROR,
+                                              G_DBUS_ERROR_UNKNOWN_METHOD, "%s", method);
+    }
+}
+
+static const GDBusInterfaceVTable sms_vtable = { sms_method, NULL, NULL, { 0 } };
+
+static void sms_pdu(Imsd *d, const char *signal, guint token, const guint8 *pdu, gsize len)
+{
+    if (d->bus && d->sms_obj)
+        g_dbus_connection_emit_signal(d->bus, NULL, OBJ_PATH, SMS_IFACE, signal,
+            g_variant_new("(u@ay)", token,
+                          g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, pdu, len, 1)),
+            NULL);
+}
+
+static void sms_incoming(ImsSms *sms, guint token, const guint8 *pdu, gsize len,
+                         gpointer data)
+{
+    (void)sms;
+    sms_pdu(data, "IncomingSms", token, pdu, len);
+}
+
+static void sms_report(ImsSms *sms, guint token, const guint8 *pdu, gsize len,
+                       gpointer data)
+{
+    (void)sms;
+    sms_pdu(data, "StatusReport", token, pdu, len);
+}
+
 static void state_changed(ImsReg *reg, ImsRegState state, gpointer data)
 {
     Imsd *d = data;
@@ -219,6 +361,8 @@ static void state_changed(ImsReg *reg, ImsRegState state, gpointer data)
     (void)reg;
     if (state != IMS_REG_REGISTERED && d->calls)
         ims_calls_drop_all(d->calls);
+    if (state != IMS_REG_REGISTERED && d->sms)
+        ims_sms_drop_all(d->sms);
     if (!d->bus || !d->reg_obj)
         return;
     g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
@@ -302,7 +446,8 @@ int main(int argc, char **argv)
     Imsd d = { 0 };
     g_autofree char *modem = NULL;
     gboolean voice = FALSE;
-    g_autofree char *factory = NULL;
+    g_autofree char *factory = NULL, *sms_psi = NULL;
+    gboolean sms = FALSE;
     GError *error = NULL;
     GDBusNodeInfo *info;
     GOptionContext *ctx;
@@ -315,6 +460,10 @@ int main(int argc, char **argv)
           "register for voice (MMTel) and handle calls", NULL },
         { "conference-factory", 0, 0, G_OPTION_ARG_STRING, &factory,
           "conference factory URI (default sip:mmtel@conf-factory.<home domain>)", "URI" },
+        { "sms", 0, 0, G_OPTION_ARG_NONE, &sms,
+          "register for SMS over IP and handle SMS", NULL },
+        { "sms-psi", 0, 0, G_OPTION_ARG_STRING, &sms_psi,
+          "the service centre's PSI (default: its number as a SIP URI)", "URI" },
         { NULL, 0, 0, 0, NULL, NULL, NULL }
     };
     guint owner;
@@ -344,6 +493,11 @@ int main(int argc, char **argv)
         d.calls = ims_calls_new(d.reg, calls_changed, call_disconnected, call_ring, &d);
         ims_calls_set_conference_factory(d.calls, factory);
     }
+    /* after the calls: it hands them what is not a MESSAGE */
+    if (sms) {
+        d.sms = ims_sms_new(d.reg, sms_incoming, sms_report, &d);
+        ims_sms_set_psi(d.sms, sms_psi);
+    }
 
     info = g_dbus_node_info_new_for_xml(introspection, NULL);
     d.reg_obj = g_dbus_connection_register_object(d.bus, OBJ_PATH,
@@ -354,8 +508,12 @@ int main(int argc, char **argv)
                                                         info->interfaces[1],
                                                         &calls_vtable, &d, NULL,
                                                         &error);
+    if (d.reg_obj && d.sms && (!d.calls || d.calls_obj))
+        d.sms_obj = g_dbus_connection_register_object(d.bus, OBJ_PATH,
+                                                      info->interfaces[2],
+                                                      &sms_vtable, &d, NULL, &error);
     g_dbus_node_info_unref(info);
-    if (!d.reg_obj || (d.calls && !d.calls_obj)) {
+    if (!d.reg_obj || (d.calls && !d.calls_obj) || (d.sms && !d.sms_obj)) {
         g_printerr("register object: %s\n", error->message);
         return 1;
     }
@@ -371,9 +529,12 @@ int main(int argc, char **argv)
     g_main_loop_run(d.loop);
 
     g_bus_unown_name(owner);
+    if (d.sms_obj)
+        g_dbus_connection_unregister_object(d.bus, d.sms_obj);
     if (d.calls_obj)
         g_dbus_connection_unregister_object(d.bus, d.calls_obj);
     g_dbus_connection_unregister_object(d.bus, d.reg_obj);
+    ims_sms_free(d.sms);
     ims_calls_free(d.calls);
     ims_reg_free(d.reg);
     ims_env_free(d.env);

@@ -23,7 +23,7 @@ core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/a
   dependencies : [glib, gio])
 
 executable('luneos-imsd',
-  'src/main.c', 'src/ofono.c', 'src/reg.c', 'src/transport.c', 'src/xfrm.c',
+  'src/main.c', 'src/ofono.c', 'src/reg.c', 'src/sms.c', 'src/transport.c', 'src/xfrm.c',
   'src/call.c', 'src/media.c', 'src/audiod.c',
   link_with : [core, aec],
   dependencies : [glib, gio, giounix, osip, gst, ls2],
@@ -71,8 +71,8 @@ test_amr = executable('test-amr', 'tests/test-amr.c',
   include_directories : include_directories('src'))
 test('amr', test_amr)
 
-test_sms = executable('test-sms', 'tests/test-sms.c',
-  link_with : core, dependencies : [glib, gio],
+test_sms = executable('test-sms', 'tests/test-sms.c', 'src/sms.c',
+  link_with : core, dependencies : [glib, gio, osip],
   include_directories : include_directories('src'))
 test('sms', test_sms)
 
