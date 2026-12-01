@@ -565,11 +565,18 @@ static void test_conference_needs_two_up(void)
 
 /* what ofono-binder-plugin's binder_voicecall_ext_supp_svc_notification()
  * and oFono make of it: MT code 2/3 to ofono_voicecall_ssn_mt_notify()
- * with call id 0, which voicecall_select() applies only while oFono has a
- * single call */
+ * with the call id the extension gives (call interface version 2, else
+ * 0); oFono's voicecall_select() takes the call with that id, and with id
+ * 0 only a single call */
+#define SSN_IDS 8
+#if BINDER_EXT_CALL_INTERFACE_VERSION >= 2
+#define SSN_CALL_ID(ext, ssn) binder_ext_call_get_ssn_call_id(ext, ssn)
+#else
+#define SSN_CALL_ID(ext, ssn) 0u
+#endif
 typedef struct {
     GString *log;                       /* "<code>/<index>/<toa>/<number> " */
-    gboolean remote_held;               /* oFono's RemoteHeld, single call */
+    gboolean remote_held[SSN_IDS];      /* oFono's RemoteHeld, by call id */
 } FakeSsn;
 
 static void ofono_ssn(BinderExtCall *ext, const BinderExtCallSuppSvcNotify *ssn,
@@ -577,15 +584,22 @@ static void ofono_ssn(BinderExtCall *ext, const BinderExtCallSuppSvcNotify *ssn,
 {
     FakeSsn *o = user_data;
     const BinderExtCallInfo *const *ci = binder_ext_call_get_calls(ext);
-    guint n = 0;
+    const guint id = SSN_CALL_ID(ext, ssn);
+    guint n = 0, only = 0;
 
     g_assert_true(ssn->mt);
     g_string_append_printf(o->log, "%d/%d/%d/%s ", ssn->code, ssn->index,
                            (int)ssn->type, ssn->number ? ssn->number : "-");
-    for (; *ci; ci++)
+    for (; *ci; ci++) {
+        if (id && (*ci)->call_id == id)
+            only = id;
+        else if (!id)
+            only = (*ci)->call_id;
         n++;
-    if (n == 1 && (ssn->code == 2 || ssn->code == 3))
-        o->remote_held = ssn->code == 2;
+    }
+    if ((id || n == 1) && only && only < SSN_IDS &&
+        (ssn->code == 2 || ssn->code == 3))
+        o->remote_held[only] = ssn->code == 2;
 }
 
 static void remote_held(ImsdLink *link, guint id, gboolean held)
@@ -600,7 +614,7 @@ static void remote_held(ImsdLink *link, guint id, gboolean held)
 static void test_remote_hold(void)
 {
     Fixture f;
-    FakeSsn o = { g_string_new(NULL), FALSE };
+    FakeSsn o = { g_string_new(NULL), { FALSE } };
     BinderExtCall *call;
     GVariant *v;
     gulong h;
@@ -618,18 +632,20 @@ static void test_remote_hold(void)
     g_assert_cmpuint(h, !=, 0);
 
     remote_held(f.link, 1, TRUE);
-    g_assert_cmpstr(o.log->str, ==, "2/1/145/31611111111 ");
-    g_assert_true(o.remote_held);
+    g_assert_cmpstr(o.log->str, ==, "2/0/145/31611111111 ");
+    g_assert_true(o.remote_held[1]);
     remote_held(f.link, 1, FALSE);
-    g_assert_cmpstr(o.log->str, ==, "2/1/145/31611111111 3/1/145/31611111111 ");
-    g_assert_false(o.remote_held);
+    g_assert_cmpstr(o.log->str, ==, "2/0/145/31611111111 3/0/145/31611111111 ");
+    g_assert_false(o.remote_held[1]);
     /* a call imsd does not list: dropped, oFono would apply it to call 1 */
     remote_held(f.link, 7, TRUE);
-    g_assert_cmpstr(o.log->str, ==, "2/1/145/31611111111 3/1/145/31611111111 ");
-    g_assert_false(o.remote_held);
+    g_assert_cmpstr(o.log->str, ==, "2/0/145/31611111111 3/0/145/31611111111 ");
+    g_assert_false(o.remote_held[1]);
+    g_assert_false(o.remote_held[7]);
 
-    /* two calls: passed on with the right call in index, but oFono (call
-     * id 0) leaves RemoteHeld alone */
+    /* two calls: the notification names call 2, so oFono (version 2)
+     * holds that one and leaves call 1 alone; built against version 1,
+     * oFono can't tell and leaves both */
     g_string_truncate(o.log, 0);
     v = g_variant_ref_sink(g_variant_new_parsed(
         "[(uint32 1, 'held', false, '+31611111111', '', false),"
@@ -637,12 +653,25 @@ static void test_remote_hold(void)
     imsd_link_set_calls(f.link, v);
     g_variant_unref(v);
     remote_held(f.link, 2, TRUE);
-    g_assert_cmpstr(o.log->str, ==, "2/2/129/0612345678 ");
-    g_assert_false(o.remote_held);
+    g_assert_cmpstr(o.log->str, ==, "2/0/129/0612345678 ");
+    g_assert_false(o.remote_held[1]);
+#if BINDER_EXT_CALL_INTERFACE_VERSION >= 2
+    g_assert_true(o.remote_held[2]);
+    remote_held(f.link, 1, TRUE);
+    g_assert_true(o.remote_held[1]);
+    remote_held(f.link, 2, FALSE);
+    g_assert_false(o.remote_held[2]);
+    g_assert_true(o.remote_held[1]);
+    g_assert_cmpstr(o.log->str, ==, "2/0/129/0612345678 2/0/145/31611111111 "
+                    "3/0/129/0612345678 ");
+#else
+    g_assert_false(o.remote_held[2]);
+#endif
 
+    g_string_truncate(o.log, 0);
     binder_ext_call_remove_handler(call, h);
     remote_held(f.link, 2, FALSE);      /* no handler: nothing */
-    g_assert_cmpstr(o.log->str, ==, "2/2/129/0612345678 ");
+    g_assert_cmpstr(o.log->str, ==, "");
     f.link->call = NULL;
     g_object_unref(call);
     g_string_free(o.log, TRUE);

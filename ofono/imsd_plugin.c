@@ -629,9 +629,11 @@ static void imsd_call_ring(GObject *call)
 /* The far end held or resumed call id: a supplementary service
  * notification, MT code 2 (held) or 3 (retrieved), which
  * ofono-binder-plugin hands to ofono_voicecall_ssn_mt_notify() and oFono
- * shows as the call's RemoteHeld. index is the call's id (the plugin
- * passes call id 0 to oFono, which then applies it only while it has a
- * single call). A call imsd no longer lists is not reported: with id 0
+ * shows as the call's RemoteHeld. call_id (call interface version 2) names
+ * the call, our ids are oFono's; the plugin passes it to oFono, which
+ * finds the call among several. Built against version 1 there is no
+ * call_id, the plugin passes 0, and oFono applies it only while it has a
+ * single call. A call imsd no longer lists is not reported: with id 0
  * oFono would put it on whatever call it has. */
 static void imsd_call_remote_held(GObject *call, const ImsdLink *link, guint id,
                                   gboolean held)
@@ -641,7 +643,10 @@ static void imsd_call_remote_held(GObject *call, const ImsdLink *link, guint id,
         BinderExtCallSuppSvcNotify ssn = {
             .mt = TRUE,
             .code = held ? 2 : 3,      /* TS 27.007 +CSSU */
-            .index = (int)id,
+            .index = 0,                /* no closed user group */
+#if BINDER_EXT_CALL_INTERFACE_VERSION >= 2
+            .call_id = id,
+#endif
         };
 
         if (ci->call_id != id)
