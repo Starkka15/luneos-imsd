@@ -852,6 +852,22 @@ static gboolean same_number(const char *a, const char *b)
     return !strcmp(da, db);
 }
 
+/* the far end as a SIP URI the REFER can carry ?Replaces= in: a tel URI
+ * takes no headers (RFC 3966), so tel:+316... becomes
+ * sip:+316...@<home domain>;user=phone (RFC 3261 19.1.6) */
+static char *refer_uri(ImsCalls *calls, const char *na)
+{
+    g_autofree char *uri = addr_uri(na);
+    g_autofree char *number = NULL;
+
+    if (!uri || g_ascii_strncasecmp(uri, "tel:", 4))
+        return g_steal_pointer(&uri);
+    number = g_strndup(uri + 4, strcspn(uri + 4, ";"));
+    if (!*number)
+        return NULL;
+    return g_strdup_printf("sip:%s@%s;user=phone", number, ims_reg_domain(calls->reg));
+}
+
 /* REFER the call into the focus, replacing its own dialog (RFC 4579 5.4,
  * RFC 3891): Replaces carries the dialog as the far end sees it */
 static gboolean merge_refer(ImsCalls *calls, Call *p)
@@ -862,7 +878,7 @@ static gboolean merge_refer(ImsCalls *calls, Call *p)
     GString *rt = g_string_new("Refer-To: <");
 
     g_free(p->party_uri);
-    p->party_uri = addr_uri(p->to_hdr);
+    p->party_uri = refer_uri(calls, p->to_hdr);
     if (!conf || !p->party_uri || !remote_tag || !local_tag(p)) {
         g_string_free(rt, TRUE);
         return FALSE;

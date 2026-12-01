@@ -1192,6 +1192,46 @@ static void test_conference_party_by_asserted_number(void)
     teardown(calls);
 }
 
+/* up to the focus answering, call 2 from tel:+31622222222; the factory
+ * INVITE is returned */
+static char *focus_up_tel(ImsCalls *calls)
+{
+    g_autofree char *offer = sdp(31000, "sendrecv"), *body = sdp(32000, "sendrecv");
+    g_autofree char *in2 = g_strdup_printf(
+        "INVITE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKin2@far\r\n"
+        "From: <tel:+31622222222;noa=international>;tag=far2\r\n"
+        "To: <sip:me@ims.example.org>\r\nCall-ID: in2@far\r\nCSeq: 1 INVITE\r\n"
+        "Contact: <sip:far2@10.0.0.1:5060>\r\nContent-Type: application/sdp\r\n"
+        "Content-Length: %zu\r\n\r\n%s", strlen(offer), offer);
+    g_autofree char *ok = NULL;
+    char *invite;
+
+    two_calls_with(calls, in2);
+    g_assert_true(ims_calls_conference(calls, op_done, NULL, NULL));
+    answer_last_reinvite("recvonly");
+    invite = g_strdup(last_sent());
+    g_assert_true(g_str_has_prefix(invite, "INVITE sip:mmtel@conf-factory."));
+    ok = invite_response(invite, 200, "OK", NULL, body);
+    feed(ok);
+    return invite;
+}
+
+/* a tel: far end is REFERred as a SIP URI: a tel URI takes no ?Replaces= */
+static void test_conference_refer_tel_party(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = focus_up_tel(calls);
+
+    g_assert_nonnull(find_sent("REFER ",
+        "\r\nRefer-To: <sip:+31622222222@ims.example.org;user=phone?Replaces=in2%40far%3Bto-tag%3Dfar2%3Bfrom-tag%3D"));
+    g_assert_null(find_sent("REFER ", "Refer-To: <tel:"));
+    /* a SIP far end is left as it is */
+    g_assert_nonnull(find_sent("REFER ",
+        "\r\nRefer-To: <sip:+31611111111@ims.example.org?Replaces=in1%40far"));
+    teardown(calls);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1227,6 +1267,7 @@ int main(int argc, char **argv)
     g_test_add_func("/call/conference-refer-refused", test_conference_refer_refused);
     g_test_add_func("/call/conference-refers-refused", test_conference_refers_refused);
     g_test_add_func("/call/conference-freed-mid-merge", test_conference_freed_mid_merge);
+    g_test_add_func("/call/conference-refer-tel-party", test_conference_refer_tel_party);
     g_test_add_func("/call/conference-needs-two", test_conference_needs_two);
     g_test_add_func("/call/conference-party-by-asserted-number",
                     test_conference_party_by_asserted_number);
