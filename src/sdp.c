@@ -171,9 +171,11 @@ gboolean ims_sdp_parse(const char *sdp, ImsSdpMedia *out, GError **error)
     g_autoptr(GPtrArray) fmts = g_ptr_array_new_with_free_func(fmt_free);
     g_autofree char *session_c = NULL, *media_c = NULL;
     g_autoptr(GArray) order = g_array_new(FALSE, FALSE, sizeof(int));
-    gboolean in_audio = FALSE, seen_audio = FALSE;
+    gboolean in_audio = FALSE, seen_audio = FALSE, seen_media = FALSE;
     long port = -1;
-    const char *dir = "sendrecv";
+    /* RFC 4566 6: a session-level direction is the default for a media
+     * section without its own (the A3's peer held calls that way) */
+    const char *session_dir = NULL, *media_dir = NULL, *dir;
 
     memset(out, 0, sizeof(*out));
     out->dtmf_pt = -1;
@@ -184,6 +186,7 @@ gboolean ims_sdp_parse(const char *sdp, ImsSdpMedia *out, GError **error)
             continue;
         if (line[0] == 'm') {
             in_audio = FALSE;
+            seen_media = TRUE;
             if (!seen_audio && g_str_has_prefix(line, "m=audio ")) {
                 g_auto(GStrv) f = g_strsplit(line + 8, " ", -1);
                 int n = (int)g_strv_length(f);
@@ -216,9 +219,13 @@ gboolean ims_sdp_parse(const char *sdp, ImsSdpMedia *out, GError **error)
         }
         if (line[0] != 'a' || (!in_audio && seen_audio))
             continue;
-        if (in_audio && (!strcmp(line, "a=sendonly") || !strcmp(line, "a=recvonly") ||
-                         !strcmp(line, "a=inactive") || !strcmp(line, "a=sendrecv")))
-            dir = line + 2;
+        if (!strcmp(line, "a=sendonly") || !strcmp(line, "a=recvonly") ||
+            !strcmp(line, "a=inactive") || !strcmp(line, "a=sendrecv")) {
+            if (in_audio)
+                media_dir = line + 2;
+            else if (!seen_media)
+                session_dir = line + 2;
+        }
         if (in_audio && g_str_has_prefix(line, "a=rtpmap:")) {
             int pt;
             char *sp = strchr(line, ' ');
@@ -301,6 +308,7 @@ gboolean ims_sdp_parse(const char *sdp, ImsSdpMedia *out, GError **error)
         return FALSE;
     }
     out->port = (guint16)port;
+    dir = media_dir ? media_dir : session_dir ? session_dir : "sendrecv";
     /* from our side: the remote's recvonly is our send, its sendonly our receive */
     out->send = strcmp(dir, "sendonly") && strcmp(dir, "inactive");
     out->recv = strcmp(dir, "recvonly") && strcmp(dir, "inactive");

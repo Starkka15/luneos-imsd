@@ -316,6 +316,55 @@ static void test_remote_hold_answered_recvonly(void)
     teardown(calls);
 }
 
+/* the sargo's hold on the A3 (2026-12-01): a=sendonly at session level,
+ * before the m= line. imsd answered sendrecv, and the network sent ACK and
+ * then BYE. It is answered recvonly (inactive for inactive) now, the call
+ * stays, and resuming at session level is answered sendrecv again. */
+static char *session_reinvite(guint cseq, const char *dir)
+{
+    g_autofree char *body = g_strdup_printf(
+        "v=0\r\no=- 1 2 IN IP4 10.9.9.9\r\ns=-\r\nc=IN IP4 10.9.9.9\r\nt=0 0\r\n"
+        "a=%s\r\nm=audio 30000 RTP/AVP 97 100\r\n"
+        "a=rtpmap:97 AMR-WB/16000\r\na=fmtp:97 octet-align=1\r\n"
+        "a=rtpmap:100 telephone-event/16000\r\n", dir);
+
+    return g_strdup_printf(
+        "INVITE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKse%u\r\n"
+        "From: <sip:+31611111111@ims.example.org>;tag=far\r\n"
+        "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in1@far\r\nCSeq: %u INVITE\r\n"
+        "Contact: <sip:far@10.0.0.1:5060>\r\nContent-Type: application/sdp\r\n"
+        "Content-Length: %zu\r\n\r\n%s", cseq, cseq, strlen(body), body);
+}
+
+static void test_remote_hold_session_level(void)
+{
+    static const struct { const char *offer, *answer; } t[] = {
+        { "sendonly", "recvonly" }, { "sendrecv", "sendrecv" },
+        { "inactive", "inactive" }, { "recvonly", "sendonly" },
+    };
+    ImsCalls *calls = setup();
+
+    incoming_answered(calls);
+    for (guint i = 0; i < G_N_ELEMENTS(t); i++) {
+        g_autofree char *msg = session_reinvite(2 + i, t[i].offer);
+        g_autofree char *want = g_strdup_printf("a=%s\r\n", t[i].answer);
+
+        feed(msg);
+        g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 200 "));
+        if (!strstr(last_sent(), want))
+            g_error("offer %s: want %s in\n%s", t[i].offer, t[i].answer, last_sent());
+    }
+    g_assert_null(strstr(events->str, "state:held"));
+    {
+        GVariant *list = g_variant_ref_sink(ims_calls_list(calls));
+
+        g_assert_cmpuint(g_variant_n_children(list), ==, 1);   /* still up */
+        g_variant_unref(list);
+    }
+    teardown(calls);
+}
+
 /* ------------------------------------------------------------- hold */
 
 static int done_ok = -1;           /* -1: not called; else the result */
@@ -1382,6 +1431,7 @@ int main(int argc, char **argv)
     g_test_add_func("/call/incoming-answer-reported-before-media",
                     test_incoming_answer_reported_before_media);
     g_test_add_func("/call/remote-hold-answered-recvonly", test_remote_hold_answered_recvonly);
+    g_test_add_func("/call/remote-hold-session-level", test_remote_hold_session_level);
     g_test_add_func("/call/hold-and-resume", test_hold_and_resume);
     g_test_add_func("/call/hold-refused", test_hold_refused);
     g_test_add_func("/call/hold-481-ends-call", test_hold_481_ends_call);

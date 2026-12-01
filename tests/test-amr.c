@@ -305,6 +305,48 @@ static void test_sdp_answer_direction(void)
     }
 }
 
+/* a direction at session level (before any m=) is the default for the
+ * audio (RFC 4566 6), as the sargo's hold offer on 2026-12-01 had it; the
+ * audio's own wins, and another stream's says nothing about the audio */
+static void test_sdp_session_direction(void)
+{
+    static const struct { const char *session, *audio, *video; const char *answer; } t[] = {
+        { "sendonly", NULL, NULL, "recvonly" },
+        { "inactive", NULL, NULL, "inactive" },
+        { "recvonly", NULL, NULL, "sendonly" },
+        { "sendrecv", NULL, NULL, "sendrecv" },
+        { "sendonly", "sendrecv", NULL, "sendrecv" },
+        { "sendrecv", "inactive", NULL, "inactive" },
+        { "sendrecv", "sendonly", NULL, "recvonly" },
+        { NULL, "recvonly", NULL, "sendonly" },
+        { NULL, NULL, "sendonly", "sendrecv" },
+        { "inactive", NULL, "sendrecv", "inactive" },
+    };
+
+    for (gsize i = 0; i < G_N_ELEMENTS(t); i++) {
+        g_autofree char *sess = t[i].session ? g_strdup_printf("a=%s\r\n", t[i].session)
+                                             : g_strdup("");
+        g_autofree char *aud = t[i].audio ? g_strdup_printf("a=%s\r\n", t[i].audio)
+                                          : g_strdup("");
+        g_autofree char *vid = t[i].video ? g_strdup_printf("m=video 30002 RTP/AVP 99\r\n"
+                                                            "a=%s\r\n", t[i].video)
+                                          : g_strdup("");
+        g_autofree char *offer = g_strdup_printf(
+            "v=0\r\no=- 1 1 IN IP4 10.0.0.1\r\ns=-\r\nc=IN IP4 10.0.0.1\r\nt=0 0\r\n%s"
+            "%sm=audio 30000 RTP/AVP 97\r\na=rtpmap:97 AMR-WB/16000\r\n"
+            "a=fmtp:97 octet-align=1\r\n%s", sess, vid, aud);
+        g_autofree char *want = g_strdup_printf("a=%s\r\n", t[i].answer);
+        g_autofree char *ans = NULL;
+        ImsSdpMedia m;
+
+        g_assert_true(ims_sdp_parse(offer, &m, NULL));
+        ans = ims_sdp_answer("10.0.0.2", 30000, &m, 2, 1, FALSE);
+        if (!strstr(ans, want))
+            g_error("case %" G_GSIZE_FORMAT ": want %s in\n%s", i, t[i].answer, ans);
+        ims_sdp_media_clear(&m);
+    }
+}
+
 /* re-offers: sendonly holds, sendrecv resumes; a remote that holds us
  * gets nothing sent (inactive / recvonly) */
 static void test_sdp_reoffer_direction(void)
@@ -346,6 +388,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sdp/be-only", test_sdp_be_only);
     g_test_add_func("/sdp/prefers-octet-aligned", test_sdp_prefers_octet_aligned);
     g_test_add_func("/sdp/answer-direction", test_sdp_answer_direction);
+    g_test_add_func("/sdp/session-direction", test_sdp_session_direction);
     g_test_add_func("/sdp/reoffer-direction", test_sdp_reoffer_direction);
     return g_test_run();
 }
