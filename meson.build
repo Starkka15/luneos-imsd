@@ -88,6 +88,13 @@ test_call = executable('test-call', 'tests/test-call.c', 'src/call.c',
   include_directories : include_directories('src'))
 test('call', test_call)
 
+# the registration's retries with a fake SIM, transport and modem watch
+test_reg = executable('test-reg', 'tests/test-reg.c', 'src/reg.c',
+  c_args : '-DMODEM_KICK_MS=100',
+  link_with : core, dependencies : [glib, gio, osip],
+  include_directories : include_directories('src'))
+test('reg', test_reg)
+
 # the SIM through a fake oFono on a private bus (needs dbus-daemon)
 test_ofono = executable('test-ofono', 'tests/test-ofono.c', 'src/ofono.c',
   link_with : core, dependencies : [glib, gio],

@@ -114,6 +114,15 @@ typedef struct {
 ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error);
 void ims_sim_free(ImsSim *sim);
 
+/* calls func when a modem or its SIM may have become usable: powered or
+ * online, the SIM present or read, SimAuthentication up. modem NULL: any */
+typedef void (*ImsModemFunc)(gpointer user_data);
+typedef struct _ImsModemWatch ImsModemWatch;
+ImsModemWatch *ims_modem_watch_new(GDBusConnection *bus, const char *modem,
+                                   ImsModemFunc func, gpointer user_data);
+void ims_modem_watch_free(ImsModemWatch *w);
+gboolean ims_modem_change_usable(const char *iface, const char *name, GVariant *value);
+
 typedef enum {
     IMS_AKA_OK,
     IMS_AKA_SYNC_FAILURE,           /* auts is set */

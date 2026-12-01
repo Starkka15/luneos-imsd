@@ -1,6 +1,7 @@
 /*
  * The SIM through oFono (ofono.c) against a fake oFono on a private bus:
- * which modem is used
+ * which modem is used, and which oFono changes count as the modem or its
+ * SIM becoming usable
  *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
@@ -193,6 +194,18 @@ static void set_modems(const FakeModem *m, int n)
     g_mutex_unlock(&lock);
 }
 
+/* a PropertyChanged from oFono */
+static void emit(const char *path, const char *iface, const char *name, GVariant *value)
+{
+    GError *error = NULL;
+
+    g_dbus_connection_emit_signal(fake_conn, NULL, path, iface, "PropertyChanged",
+                                  g_variant_new("(sv)", name, value), &error);
+    g_assert_no_error(error);
+    g_dbus_connection_flush_sync(fake_conn, NULL, &error);
+    g_assert_no_error(error);
+}
+
 static GDBusConnection *client(void)
 {
     GError *error = NULL;
@@ -311,6 +324,148 @@ static void test_no_usable_modem(void)
     g_object_unref(bus);
 }
 
+/* -------------------------------------------------------------- changes */
+
+static void test_change_usable(void)
+{
+    const char *with_auth[] = { "org.ofono.SimManager", "org.ofono.SimAuthentication", NULL };
+    const char *without[] = { "org.ofono.SimManager", NULL };
+    struct {
+        const char *iface, *name;
+        GVariant *value;
+        gboolean usable;
+    } c[] = {
+        { "org.ofono.Modem", "Powered", g_variant_new_boolean(TRUE), TRUE },
+        { "org.ofono.Modem", "Powered", g_variant_new_boolean(FALSE), FALSE },
+        { "org.ofono.Modem", "Online", g_variant_new_boolean(TRUE), TRUE },
+        { "org.ofono.Modem", "Online", g_variant_new_boolean(FALSE), FALSE },
+        { "org.ofono.Modem", "Online", g_variant_new_string("true"), FALSE },
+        { "org.ofono.Modem", "Interfaces", g_variant_new_strv(with_auth, -1), TRUE },
+        { "org.ofono.Modem", "Interfaces", g_variant_new_strv(without, -1), FALSE },
+        { "org.ofono.Modem", "Interfaces", g_variant_new_string("org.ofono.SimAuthentication"), FALSE },
+        { "org.ofono.Modem", "Lockdown", g_variant_new_boolean(TRUE), FALSE },
+        { "org.ofono.SimManager", "Present", g_variant_new_boolean(TRUE), TRUE },
+        { "org.ofono.SimManager", "Present", g_variant_new_boolean(FALSE), FALSE },
+        { "org.ofono.SimManager", "SubscriberIdentity", g_variant_new_string("001010123456789"), TRUE },
+        { "org.ofono.SimManager", "SubscriberIdentity", g_variant_new_string(""), FALSE },
+        { "org.ofono.SimManager", "SubscriberIdentity", g_variant_new_boolean(TRUE), FALSE },
+        { "org.ofono.SimManager", "Powered", g_variant_new_boolean(TRUE), FALSE },
+        { "org.ofono.NetworkRegistration", "Strength", g_variant_new_byte(80), FALSE },
+        { "org.ofono.NetworkRegistration", "Online", g_variant_new_boolean(TRUE), FALSE },
+    };
+
+    for (gsize i = 0; i < G_N_ELEMENTS(c); i++) {
+        g_variant_ref_sink(c[i].value);
+        if (ims_modem_change_usable(c[i].iface, c[i].name, c[i].value) != c[i].usable)
+            g_error("case %" G_GSIZE_FORMAT ": %s %s", i, c[i].iface, c[i].name);
+        g_variant_unref(c[i].value);
+    }
+    g_assert_false(ims_modem_change_usable(NULL, "Online", NULL));
+}
+
+static guint kicks;
+static gboolean synced;
+
+static void kicked(gpointer data)
+{
+    (void)data;
+    kicks++;
+}
+
+static void sync_seen(GDBusConnection *c, const char *sender, const char *path,
+                      const char *iface, const char *signal, GVariant *params,
+                      gpointer data)
+{
+    (void)c; (void)sender; (void)path; (void)iface; (void)signal; (void)params;
+    (void)data;
+    synced = TRUE;
+}
+
+static gboolean timed_out(gpointer data)
+{
+    *(gboolean *)data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/* one round trip to the bus: match rules added before it are in place */
+static void bus_round_trip(GDBusConnection *bus)
+{
+    GVariant *r = g_dbus_connection_call_sync(bus, "org.freedesktop.DBus",
+                                              "/org/freedesktop/DBus",
+                                              "org.freedesktop.DBus", "GetId",
+                                              NULL, NULL, G_DBUS_CALL_FLAGS_NONE,
+                                              -1, NULL, NULL);
+
+    g_assert_nonnull(r);
+    g_variant_unref(r);
+}
+
+/* every signal oFono sent so far has been handled: the fake's signals
+ * arrive in order, so once a last marker signal is in, so are they */
+static void sync_signals(void)
+{
+    gboolean late = FALSE;
+    guint id = g_timeout_add_seconds(5, timed_out, &late);
+
+    synced = FALSE;
+    emit("/", "org.example.Test", "Sync", g_variant_new_boolean(TRUE));
+    while (!late && !synced)
+        g_main_context_iteration(NULL, TRUE);
+    g_assert_false(late);
+    g_source_remove(id);
+}
+
+/* the signals that count reach the function; the others do not */
+static void test_watch(void)
+{
+    GDBusConnection *bus = client();
+    guint sync_id = g_dbus_connection_signal_subscribe(bus, "org.ofono", "org.example.Test",
+                                                       "PropertyChanged", "/", NULL,
+                                                       G_DBUS_SIGNAL_FLAGS_NONE,
+                                                       sync_seen, NULL, NULL);
+    ImsModemWatch *w = ims_modem_watch_new(bus, "/ril_0", kicked, NULL);
+    ImsModemWatch *any;
+
+    kicks = 0;
+    bus_round_trip(bus);
+
+    emit("/ril_0", "org.ofono.Modem", "Powered", g_variant_new_boolean(TRUE));
+    sync_signals();
+    g_assert_cmpuint(kicks, ==, 1);
+    emit("/ril_0", "org.ofono.Modem", "Online", g_variant_new_boolean(FALSE));
+    emit("/ril_1", "org.ofono.Modem", "Online", g_variant_new_boolean(TRUE));      /* not ours */
+    emit("/ril_1", "org.ofono.SimManager", "Present", g_variant_new_boolean(TRUE)); /* not ours */
+    emit("/ril_0", "org.ofono.NetworkRegistration", "Strength", g_variant_new_byte(80));
+    sync_signals();
+    g_assert_cmpuint(kicks, ==, 1);
+    emit("/ril_0", "org.ofono.SimManager", "Present", g_variant_new_boolean(TRUE));
+    sync_signals();
+    g_assert_cmpuint(kicks, ==, 2);
+    emit("/ril_0", "org.ofono.SimManager", "SubscriberIdentity",
+         g_variant_new_string("001010123456789"));
+    emit("/ril_0", "org.ofono.Modem", "Online", g_variant_new_boolean(TRUE));
+    sync_signals();
+    g_assert_cmpuint(kicks, ==, 4);
+
+    /* freed: no more calls from it; a watch on any modem sees both */
+    ims_modem_watch_free(w);
+    any = ims_modem_watch_new(bus, NULL, kicked, NULL);
+    bus_round_trip(bus);
+    emit("/ril_1", "org.ofono.Modem", "Online", g_variant_new_boolean(TRUE));
+    emit("/ril_0", "org.ofono.Modem", "Online", g_variant_new_boolean(TRUE));
+    emit("/ril_0", "org.ofono.SimManager", "Present", g_variant_new_boolean(TRUE));
+    sync_signals();
+    g_assert_cmpuint(kicks, ==, 7);
+
+    ims_modem_watch_free(any);
+    ims_modem_watch_free(NULL);
+    emit("/ril_0", "org.ofono.Modem", "Online", g_variant_new_boolean(TRUE));
+    sync_signals();
+    g_assert_cmpuint(kicks, ==, 7);
+    g_dbus_connection_signal_unsubscribe(bus, sync_id);
+    g_object_unref(bus);
+}
+
 int main(int argc, char **argv)
 {
     int rc;
@@ -328,6 +483,8 @@ int main(int argc, char **argv)
     g_test_add_func("/ofono/airplane-modem", test_airplane_modem);
     g_test_add_func("/ofono/skips-unusable", test_skips_unusable);
     g_test_add_func("/ofono/no-usable-modem", test_no_usable_modem);
+    g_test_add_func("/ofono/change-usable", test_change_usable);
+    g_test_add_func("/ofono/watch", test_watch);
     rc = g_test_run();
 
     g_main_loop_quit(fake_loop);

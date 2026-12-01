@@ -23,6 +23,11 @@
 #define RESPONSE_TIMEOUT_S 32          /* 64*T1 */
 #define BACKOFF_MIN_S 60
 #define BACKOFF_MAX_S 3600
+/* a modem or SIM that became usable: retry after this, so the burst of
+ * oFono changes that comes with it (Powered, Online, SIM read) is in */
+#ifndef MODEM_KICK_MS
+#define MODEM_KICK_MS 1000
+#endif
 #define MAX_REJECTIONS 2
 #define DEFAULT_EXPIRES 600000
 #define SA_REQID_BASE 0x4d530000u      /* our reqids, apart from charon's */
@@ -39,6 +44,7 @@ typedef enum {
 struct _ImsReg {
     GDBusConnection *bus;
     char *modem;
+    ImsModemWatch *modem_watch;       /* retries at once when it is usable */
     ImsRegStateFunc changed;
     gpointer user_data;
     ImsRegState state;
@@ -179,6 +185,22 @@ static gboolean retry_cb(gpointer data)
     reg->env = env;
     ims_reg_start(reg, NULL);
     return G_SOURCE_REMOVE;
+}
+
+/* The modem or its SIM became usable (airplane mode off, the SIM read):
+ * a registration waiting out its backoff tries again now, from the
+ * shortest backoff. One rejected too often has no retry timer: it waits
+ * for a new tunnel. */
+static void modem_usable(gpointer data)
+{
+    ImsReg *reg = data;
+
+    if (reg->state != IMS_REG_FAILED || !reg->timer)
+        return;
+    g_message("modem or SIM usable: retrying now");
+    clear_timer(&reg->timer);
+    reg->backoff = BACKOFF_MIN_S;
+    reg->timer = g_timeout_add(MODEM_KICK_MS, retry_cb, reg);
 }
 
 static void fail(ImsReg *reg, gboolean rejection, const char *why)
@@ -764,6 +786,7 @@ ImsReg *ims_reg_new(GDBusConnection *bus, const char *modem,
     reg->changed = changed;
     reg->user_data = user_data;
     reg->backoff = BACKOFF_MIN_S;
+    reg->modem_watch = ims_modem_watch_new(bus, modem, modem_usable, reg);
     return reg;
 }
 
@@ -771,6 +794,7 @@ void ims_reg_free(ImsReg *reg)
 {
     if (!reg)
         return;
+    ims_modem_watch_free(reg->modem_watch);
     teardown(reg);
     ims_env_free(reg->env);
     g_object_unref(reg->bus);

@@ -11,7 +11,8 @@ IMS PDN through oFono, and does the IMS side on the host:
   P-CSCF, installed over netlink XFRM and nested in the ePDG tunnel
 - registration, refresh before expiry, de-registration on stop
   (TS 24.229 5.1.1), with a back-off and a stop after two rejections so a
-  misconfiguration cannot get the SIM barred
+  misconfiguration cannot get the SIM barred; a retry comes at once when
+  oFono reports the modem powered or online or the SIM read
 - in airplane mode (radio off, Wi-Fi on): the SIM of a powered modem is
   used whether or not the modem is online
 - voice calls: dial, answer, hang up, DTMF, AMR-WB/AMR media,

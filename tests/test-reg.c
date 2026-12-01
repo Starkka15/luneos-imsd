@@ -1,0 +1,472 @@
+/*
+ * The registration (reg.c) against a fake SIM, a fake transport and a fake
+ * modem watch: what it does when the modem or SIM becomes usable while it
+ * waits out its backoff
+ *
+ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "imsd.h"
+
+#include <string.h>
+
+/* ------------------------------------------------------------- fakes */
+
+static gboolean sim_ok;           /* ims_sim_read finds a SIM */
+static guint sim_reads;
+static gboolean tp_ok;            /* ims_transport_new gives sockets */
+static guint sends;
+static GString *last_sent;        /* the last message reg.c sent */
+static ImsTpRecvFunc tp_recv;
+static gpointer tp_data;
+static ImsTransport *tp_last;
+static ImsModemFunc watch_func;
+static gpointer watch_data;
+static guint watches, watches_freed;
+static char *watch_modem;
+static GString *logged;           /* the warnings and messages, in order */
+
+ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error)
+{
+    ImsSim *sim;
+
+    (void)bus;
+    sim_reads++;
+    if (!sim_ok) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                    "no powered modem with a ready SIM");
+        return NULL;
+    }
+    sim = g_new0(ImsSim, 1);
+    sim->modem = g_strdup(modem ? modem : "/ril_0");
+    sim->imsi = g_strdup("001010123456789");
+    sim->mcc = g_strdup("001");
+    sim->mnc = g_strdup("01");
+    sim->usim = g_strdup("/ril_0/usim");
+    return sim;
+}
+
+void ims_sim_free(ImsSim *sim)
+{
+    if (!sim)
+        return;
+    g_free(sim->modem);
+    g_free(sim->imsi);
+    g_free(sim->mcc);
+    g_free(sim->mnc);
+    g_free(sim->imei);
+    g_free(sim->usim);
+    g_free(sim);
+}
+
+void ims_sim_aka(GDBusConnection *bus, const ImsSim *sim, const guint8 rand[16],
+                 const guint8 autn[16], ImsAkaFunc done, gpointer user_data)
+{
+    ImsAka aka = { 0 };
+
+    (void)bus; (void)sim; (void)rand; (void)autn;
+    aka.result = IMS_AKA_OK;
+    aka.res_len = 8;
+    memset(aka.res, 0x11, sizeof(aka.res));
+    memset(aka.ck, 0x22, sizeof(aka.ck));
+    memset(aka.ik, 0x33, sizeof(aka.ik));
+    done(&aka, user_data);
+}
+
+ImsModemWatch *ims_modem_watch_new(GDBusConnection *bus, const char *modem,
+                                   ImsModemFunc func, gpointer user_data)
+{
+    (void)bus;
+    watches++;
+    g_free(watch_modem);
+    watch_modem = g_strdup(modem);
+    watch_func = func;
+    watch_data = user_data;
+    return (ImsModemWatch *)&watch_func;
+}
+
+void ims_modem_watch_free(ImsModemWatch *w)
+{
+    g_assert_true(w == (ImsModemWatch *)&watch_func);
+    watches_freed++;
+    watch_func = NULL;
+}
+
+struct _ImsTransport { int unused; };
+
+ImsTransport *ims_transport_new(const char *addr, guint16 port_c, guint16 port_s,
+                                ImsTpRecvFunc recv, gpointer user_data,
+                                GError **error)
+{
+    (void)addr; (void)port_c; (void)port_s;
+    if (!tp_ok) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "no sockets here");
+        return NULL;
+    }
+    tp_recv = recv;
+    tp_data = user_data;
+    tp_last = g_new0(ImsTransport, 1);
+    return tp_last;
+}
+
+void ims_transport_free(ImsTransport *tp) { g_free(tp); }
+
+gboolean ims_transport_send_udp(ImsTransport *tp, gboolean from_server,
+                                const char *dst, guint16 dport,
+                                const char *data, gsize len, GError **error)
+{
+    (void)tp; (void)from_server; (void)dst; (void)dport; (void)error;
+    sends++;
+    g_string_assign(last_sent, "");
+    g_string_append_len(last_sent, data, (gssize)len);
+    return TRUE;
+}
+
+gboolean ims_transport_send_tcp(ImsTransport *tp, const char *dst, guint16 dport,
+                                const char *data, gsize len, GError **error)
+{
+    (void)tp; (void)dst; (void)dport; (void)error;
+    sends++;
+    g_string_assign(last_sent, "");
+    g_string_append_len(last_sent, data, (gssize)len);
+    return TRUE;
+}
+
+gboolean ims_transport_reply(ImsTransport *tp, ImsTpKind kind, const char *peer,
+                             guint16 peer_port, guint16 local_port,
+                             const char *data, gsize len, GError **error)
+{
+    (void)tp; (void)kind; (void)peer; (void)peer_port; (void)local_port;
+    (void)data; (void)len; (void)error;
+    return TRUE;
+}
+
+gboolean ims_xfrm_install(ImsSaSet *set, GError **error)
+{
+    (void)set; (void)error;
+    return TRUE;
+}
+
+void ims_sa_set_free(ImsSaSet *set)
+{
+    if (!set)
+        return;
+    g_free(set->ue);
+    g_free(set->pcscf);
+    g_free(set->tunnel_local);
+    g_free(set->tunnel_remote);
+    g_free(set->alg);
+    g_free(set->ealg);
+    g_free(set);
+}
+
+/* ------------------------------------------------------------ helpers */
+
+/* the value of a header of the last message sent, NULL if none */
+static char *sent_header(const char *name)
+{
+    g_autofree char *key = g_strdup_printf("\r\n%s: ", name);
+    const char *h = strstr(last_sent->str, key), *end;
+
+    if (!h)
+        return NULL;
+    h += strlen(key);
+    end = strstr(h, "\r\n");
+    return end ? g_strndup(h, (gsize)(end - h)) : NULL;
+}
+
+/* the P-CSCF answers the last REGISTER */
+static void answer(int code, const char *reason, const char *extra)
+{
+    g_autofree char *via = sent_header("Via"), *from = sent_header("From");
+    g_autofree char *to = sent_header("To"), *cid = sent_header("Call-ID");
+    g_autofree char *cseq = sent_header("CSeq");
+    g_autofree char *msg = NULL;
+
+    g_assert_nonnull(via);
+    g_assert_nonnull(cid);
+    g_assert_nonnull(cseq);
+    msg = g_strdup_printf("SIP/2.0 %d %s\r\nVia: %s\r\nFrom: %s\r\nTo: %s;tag=pcscf\r\n"
+                          "Call-ID: %s\r\nCSeq: %s\r\n%sContent-Length: 0\r\n\r\n",
+                          code, reason, via, from, to, cid, cseq, extra ? extra : "");
+    tp_recv(tp_last, msg, strlen(msg), IMS_TP_UDP, "10.0.0.1", 5060, 5060, tp_data);
+}
+
+/* 401 with an AKA challenge, the fake SIM answers, 200 OK */
+static void register_fully(void)
+{
+    guint8 nonce[32];
+    g_autofree char *b64 = NULL, *chal = NULL;
+
+    memset(nonce, 0x5a, sizeof(nonce));
+    b64 = g_base64_encode(nonce, sizeof(nonce));
+    chal = g_strdup_printf("WWW-Authenticate: Digest realm=\"ims.example.org\", "
+                           "nonce=\"%s\", algorithm=AKAv1-MD5, qop=\"auth\"\r\n"
+                           "Security-Server: ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;"
+                           "spi-c=1111;spi-s=2222;port-c=5062;port-s=5064;q=0.1\r\n", b64);
+    answer(401, "Unauthorized", chal);
+    answer(200, "OK", "Expires: 600000\r\n");
+}
+
+static void log_handler(const char *domain, GLogLevelFlags level,
+                        const char *message, gpointer data)
+{
+    (void)domain; (void)level; (void)data;
+    g_string_append_printf(logged, "%s\n", message);
+}
+
+static GDBusConnection *fake_bus(void)
+{
+    /* reg.c only refs it and hands it to the fakes */
+    return (GDBusConnection *)g_object_new(G_TYPE_OBJECT, NULL);
+}
+
+static ImsEnv *tunnel(void)
+{
+    ImsEnv *env = ims_env_parse("VOWIFI_REQID=1\nVOWIFI_LOCAL=192.168.1.234\n"
+                                "VOWIFI_EPDG=192.0.2.1\nVOWIFI_VIP4_1=10.0.0.2\n"
+                                "VOWIFI_PCSCF4_1=10.0.0.1\n", NULL);
+
+    g_assert_nonnull(env);
+    return env;
+}
+
+static gboolean quit_cb(gpointer data)
+{
+    *(gboolean *)data = TRUE;
+    return G_SOURCE_REMOVE;
+}
+
+/* iterate for ms, or until the SIM was read reads times */
+static void run_until_reads(guint reads, guint ms)
+{
+    gboolean done = FALSE;
+    guint id = g_timeout_add(ms, quit_cb, &done);
+
+    while (!done && sim_reads < reads)
+        g_main_context_iteration(NULL, TRUE);
+    if (!done)
+        g_source_remove(id);
+}
+
+static ImsReg *setup(const char *modem)
+{
+    GDBusConnection *bus = fake_bus();
+    ImsReg *reg;
+
+    sim_ok = FALSE;
+    tp_ok = FALSE;
+    sim_reads = sends = watches = watches_freed = 0;
+    g_string_truncate(logged, 0);
+    reg = ims_reg_new(bus, modem, NULL, NULL);
+    g_object_unref(bus);
+    return reg;
+}
+
+static void teardown_reg(ImsReg *reg)
+{
+    ims_reg_free(reg);
+    /* the transport goes from an idle */
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+}
+
+/* ------------------------------------------------------------- tests */
+
+/* the registration watches the modem it was given, or any */
+static void test_watch_lifetime(void)
+{
+    ImsReg *reg = setup("/ril_1");
+
+    g_assert_cmpuint(watches, ==, 1);
+    g_assert_cmpstr(watch_modem, ==, "/ril_1");
+    g_assert_nonnull(watch_func);
+    g_assert_true(watch_data == reg);
+    teardown_reg(reg);
+    g_assert_cmpuint(watches_freed, ==, 1);
+
+    reg = setup(NULL);
+    g_assert_null(watch_modem);
+    teardown_reg(reg);
+    g_assert_cmpuint(watches_freed, ==, 1);
+}
+
+/* Airplane mode off: the SIM was not usable, the registration waits out
+ * its 60 s backoff; the modem coming online retries it at once */
+static void test_usable_retries_now(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+
+    ims_reg_start(reg, env);
+    g_assert_cmpuint(sim_reads, ==, 1);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    g_assert_nonnull(strstr(logged->str, "retrying in 60 s"));
+
+    /* meanwhile nothing happens by itself */
+    run_until_reads(2, 600);
+    g_assert_cmpuint(sim_reads, ==, 1);
+
+    sim_ok = TRUE;
+    watch_func(watch_data);
+    run_until_reads(2, 3000);
+    g_assert_cmpuint(sim_reads, ==, 2);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);   /* no sockets */
+    g_assert_nonnull(strstr(logged->str, "modem or SIM usable: retrying now"));
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
+/* A burst of changes is one retry, and the backoff starts over */
+static void test_usable_resets_backoff(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+    const char *last;
+
+    ims_reg_start(reg, env);              /* fails: retry in 60, next 120 */
+    watch_func(watch_data);
+    watch_func(watch_data);
+    watch_func(watch_data);
+    run_until_reads(3, 600);
+    g_assert_cmpuint(sim_reads, ==, 2);
+    last = g_strrstr(logged->str, "retrying in");
+    g_assert_nonnull(last);
+    g_assert_true(g_str_has_prefix(last, "retrying in 60 s"));
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
+/* without a tunnel there is nothing to register over */
+static void test_usable_without_tunnel(void)
+{
+    ImsReg *reg = setup(NULL);
+
+    sim_ok = TRUE;
+    watch_func(watch_data);
+    run_until_reads(1, 600);
+    g_assert_cmpuint(sim_reads, ==, 0);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_IDLE);
+    teardown_reg(reg);
+}
+
+/* a registration under way is left alone */
+static void test_usable_while_registering(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, env);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+    g_assert_cmpuint(sends, ==, 1);
+    watch_func(watch_data);
+    run_until_reads(2, 600);
+    g_assert_cmpuint(sim_reads, ==, 1);
+    g_assert_cmpuint(sends, ==, 1);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
+/* registered, with its refresh timer: left alone */
+static void test_usable_while_registered(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+    guint before;
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, env);
+    register_fully();
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+    before = sends;
+    watch_func(watch_data);
+    run_until_reads(2, 600);
+    g_assert_cmpuint(sim_reads, ==, 1);
+    g_assert_cmpuint(sends, ==, before);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
+/* rejected: the retry comes at once, the rejections still count, and
+ * after the second the registration waits for a new tunnel */
+static void test_usable_after_rejections(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, env);
+    answer(403, "Forbidden", NULL);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    watch_func(watch_data);
+    run_until_reads(2, 3000);
+    g_assert_cmpuint(sim_reads, ==, 2);
+
+    answer(403, "Forbidden", NULL);                /* the second: halted */
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    g_assert_nonnull(strstr(logged->str, "rejected 2 times"));
+    watch_func(watch_data);
+    run_until_reads(3, 600);
+    g_assert_cmpuint(sim_reads, ==, 2);
+    /* and it does not claim to retry: the first kick was the only one */
+    g_assert_true(strstr(logged->str, "retrying now") ==
+                  g_strrstr(logged->str, "retrying now"));
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
+/* after a stop the backoff timer is gone: nothing to retry */
+static void test_usable_after_stop(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+
+    ims_reg_start(reg, env);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    ims_reg_abandon(reg);
+    sim_ok = TRUE;
+    watch_func(watch_data);
+    run_until_reads(2, 600);
+    g_assert_cmpuint(sim_reads, ==, 1);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_IDLE);
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
+int main(int argc, char **argv)
+{
+    int rc;
+
+    g_test_init(&argc, &argv, NULL);
+    logged = g_string_new(NULL);
+    last_sent = g_string_new(NULL);
+    /* the registration warns when it fails: that is expected here */
+    g_log_set_always_fatal(G_LOG_FATAL_MASK | G_LOG_LEVEL_CRITICAL);
+    g_log_set_handler(G_LOG_DOMAIN, G_LOG_LEVEL_WARNING | G_LOG_LEVEL_MESSAGE,
+                      log_handler, NULL);
+    g_test_add_func("/reg/watch-lifetime", test_watch_lifetime);
+    g_test_add_func("/reg/usable-retries-now", test_usable_retries_now);
+    g_test_add_func("/reg/usable-resets-backoff", test_usable_resets_backoff);
+    g_test_add_func("/reg/usable-without-tunnel", test_usable_without_tunnel);
+    g_test_add_func("/reg/usable-while-registering", test_usable_while_registering);
+    g_test_add_func("/reg/usable-while-registered", test_usable_while_registered);
+    g_test_add_func("/reg/usable-after-rejections", test_usable_after_rejections);
+    g_test_add_func("/reg/usable-after-stop", test_usable_after_stop);
+    rc = g_test_run();
+    g_free(watch_modem);
+    g_string_free(logged, TRUE);
+    g_string_free(last_sent, TRUE);
+    return rc;
+}

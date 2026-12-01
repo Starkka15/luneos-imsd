@@ -249,3 +249,103 @@ void ims_sim_aka(GDBusConnection *bus, const ImsSim *sim,
                            "UmtsAuthenticate", args, G_VARIANT_TYPE("(a{say})"),
                            G_DBUS_CALL_FLAGS_NONE, 30000, NULL, aka_done, call);
 }
+
+/* ------------------------------------------------------------ watching */
+
+struct _ImsModemWatch {
+    GDBusConnection *bus;
+    guint modem_id;
+    guint sim_id;
+    ImsModemFunc func;
+    gpointer user_data;
+};
+
+static gboolean has_string(GVariant *v, const char *want)
+{
+    GVariantIter it;
+    const char *s;
+
+    if (!g_variant_is_of_type(v, G_VARIANT_TYPE_STRING_ARRAY))
+        return FALSE;
+    g_variant_iter_init(&it, v);
+    while (g_variant_iter_next(&it, "&s", &s))
+        if (!g_strcmp0(s, want))
+            return TRUE;
+    return FALSE;
+}
+
+/* does this change make the modem or its SIM more usable for IMS? */
+gboolean ims_modem_change_usable(const char *iface, const char *name, GVariant *value)
+{
+    if (!iface || !name || !value)
+        return FALSE;
+    if (!g_strcmp0(iface, "org.ofono.Modem")) {
+        if (!g_strcmp0(name, "Powered") || !g_strcmp0(name, "Online"))
+            return g_variant_is_of_type(value, G_VARIANT_TYPE_BOOLEAN) &&
+                   g_variant_get_boolean(value);
+        /* AKA goes through SimAuthentication, which comes after the SIM */
+        if (!g_strcmp0(name, "Interfaces"))
+            return has_string(value, "org.ofono.SimAuthentication");
+        return FALSE;
+    }
+    if (!g_strcmp0(iface, "org.ofono.SimManager")) {
+        if (!g_strcmp0(name, "Present"))
+            return g_variant_is_of_type(value, G_VARIANT_TYPE_BOOLEAN) &&
+                   g_variant_get_boolean(value);
+        if (!g_strcmp0(name, "SubscriberIdentity"))
+            return g_variant_is_of_type(value, G_VARIANT_TYPE_STRING) &&
+                   *g_variant_get_string(value, NULL);
+    }
+    return FALSE;
+}
+
+static void property_changed(GDBusConnection *bus, const char *sender,
+                             const char *path, const char *iface,
+                             const char *signal, GVariant *params, gpointer data)
+{
+    ImsModemWatch *w = data;
+    const char *name;
+    GVariant *value;
+    gboolean usable;
+
+    (void)bus;
+    (void)sender;
+    (void)path;
+    (void)signal;
+    if (!g_variant_is_of_type(params, G_VARIANT_TYPE("(sv)")))
+        return;
+    g_variant_get(params, "(&sv)", &name, &value);
+    usable = ims_modem_change_usable(iface, name, value);
+    g_variant_unref(value);
+    if (usable)
+        w->func(w->user_data);
+}
+
+ImsModemWatch *ims_modem_watch_new(GDBusConnection *bus, const char *modem,
+                                   ImsModemFunc func, gpointer user_data)
+{
+    ImsModemWatch *w = g_new0(ImsModemWatch, 1);
+
+    w->bus = g_object_ref(bus);
+    w->func = func;
+    w->user_data = user_data;
+    w->modem_id = g_dbus_connection_signal_subscribe(bus, OFONO, "org.ofono.Modem",
+                                                     "PropertyChanged", modem, NULL,
+                                                     G_DBUS_SIGNAL_FLAGS_NONE,
+                                                     property_changed, w, NULL);
+    w->sim_id = g_dbus_connection_signal_subscribe(bus, OFONO, "org.ofono.SimManager",
+                                                   "PropertyChanged", modem, NULL,
+                                                   G_DBUS_SIGNAL_FLAGS_NONE,
+                                                   property_changed, w, NULL);
+    return w;
+}
+
+void ims_modem_watch_free(ImsModemWatch *w)
+{
+    if (!w)
+        return;
+    g_dbus_connection_signal_unsubscribe(w->bus, w->modem_id);
+    g_dbus_connection_signal_unsubscribe(w->bus, w->sim_id);
+    g_object_unref(w->bus);
+    g_free(w);
+}
