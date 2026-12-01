@@ -27,6 +27,7 @@ static const char introspection[] =
     "    <property name='AssociatedUris' type='as' access='read'/>"
     "    <property name='Pcscf' type='s' access='read'/>"
     "    <property name='Voice' type='b' access='read'/>"
+    "    <property name='Bearer' type='s' access='read'/>"
     "  </interface>"
     "  <interface name='" CALLS_IFACE "'>"
     "    <method name='Dial'><arg name='number' type='s' direction='in'/>"
@@ -67,6 +68,8 @@ static GVariant *prop_value(Imsd *d, const char *name)
     }
     if (!g_strcmp0(name, "Voice"))
         return g_variant_new_boolean(ims_reg_voice(d->reg));
+    if (!g_strcmp0(name, "Bearer"))
+        return g_variant_new_string(ims_bearer_name(ims_reg_bearer(d->reg)));
     if (!g_strcmp0(name, "Pcscf")) {
         const char *p = ims_reg_pcscf(d->reg);
 
@@ -189,6 +192,7 @@ static void state_changed(ImsReg *reg, ImsRegState state, gpointer data)
     g_variant_builder_add(&b, "{sv}", "AssociatedUris", prop_value(d, "AssociatedUris"));
     g_variant_builder_add(&b, "{sv}", "Pcscf", prop_value(d, "Pcscf"));
     g_variant_builder_add(&b, "{sv}", "Voice", prop_value(d, "Voice"));
+    g_variant_builder_add(&b, "{sv}", "Bearer", prop_value(d, "Bearer"));
     g_dbus_connection_emit_signal(d->bus, NULL, OBJ_PATH,
                                   "org.freedesktop.DBus.Properties",
                                   "PropertiesChanged",

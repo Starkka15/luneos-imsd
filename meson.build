@@ -55,6 +55,10 @@ if ofono.found() and binderext.found()
     dependencies : [glib, gio, ofono.partial_dependency(compile_args : true), binderext],
     install : true,
     install_dir : ofono.get_variable(pkgconfig : 'plugindir'))
+  # the extension itself, built into the test with oFono's log stubbed
+  test_plugin = executable('test-plugin', 'tests/test-plugin.c',
+    dependencies : [glib, gio, ofono.partial_dependency(compile_args : true), binderext])
+  test('plugin', test_plugin)
 endif
 
 test_auth = executable('test-auth', 'tests/test-auth.c',

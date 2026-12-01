@@ -884,6 +884,18 @@ const char *ims_reg_pcscf(ImsReg *reg)
 
 /* ------------------------------------------------- for the call module */
 
+const char *ims_bearer_name(ImsBearer bearer)
+{
+    return bearer == IMS_BEARER_LTE ? "cellular" : "iwlan";
+}
+
+/* only the ePDG for now */
+ImsBearer ims_reg_bearer(ImsReg *reg)
+{
+    (void)reg;
+    return IMS_BEARER_EPDG;
+}
+
 void ims_reg_set_voice(ImsReg *reg, gboolean voice)
 {
     reg->voice = voice;

@@ -194,6 +194,16 @@ const char *ims_reg_pcscf(ImsReg *reg);
 typedef void (*ImsRegSipFunc)(ImsReg *reg, void *msg, ImsTpKind kind,
                               const char *peer, guint16 peer_port,
                               guint16 local_port, gpointer user_data);
+/* what the registration runs over: the ePDG tunnel over Wi-Fi, or the
+ * LTE IMS PDN */
+typedef enum {
+    IMS_BEARER_EPDG,
+    IMS_BEARER_LTE
+} ImsBearer;
+
+/* "iwlan" or "cellular", as oFono's IpMultimediaSystem names them */
+const char *ims_bearer_name(ImsBearer bearer);
+ImsBearer ims_reg_bearer(ImsReg *reg);
 void ims_reg_set_voice(ImsReg *reg, gboolean voice);
 gboolean ims_reg_voice(ImsReg *reg);
 void ims_reg_set_sip_handler(ImsReg *reg, ImsRegSipFunc cb, gpointer data);

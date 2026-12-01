@@ -7,7 +7,9 @@
  * call. Enabled in binder.conf with "extPlugin = imsd".
  *
  * IMS counts as registered (and dials go here) only while luneos-imsd is
- * registered with voice; otherwise oFono uses the modem's CS calls.
+ * registered with voice; otherwise oFono uses the modem's CS calls. The
+ * registration's technology is imsd's bearer: IWLAN over the ePDG,
+ * CELLULAR over the LTE IMS PDN.
  *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
@@ -43,6 +45,7 @@ typedef struct imsd_link {
     gboolean present;
     gboolean registered;
     gboolean voice;
+    gboolean cellular;                  /* imsd's Bearer is "cellular" */
     GPtrArray *calls;                   /* BinderExtCallInfo*, NULL-terminated */
     GObject *ims;                       /* ImsdIms, not referenced */
     GObject *call;                      /* ImsdCall, not referenced */
@@ -109,12 +112,21 @@ static void imsd_link_set_calls(ImsdLink *link, GVariant *list)
     g_ptr_array_add(link->calls, NULL);
 }
 
+/* what oFono is told: registered for voice and over which bearer */
+static BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY imsd_link_technology(ImsdLink *link)
+{
+    if (!link->present || !link->registered || !link->voice)
+        return BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN;
+    return link->cellular ? BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_CELLULAR
+                          : BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN;
+}
+
 static void imsd_link_update_reg(ImsdLink *link, GVariant *props)
 {
     GVariantIter it;
     const char *key;
     GVariant *v;
-    gboolean old = link->registered && link->voice;
+    BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY old = imsd_link_technology(link);
 
     g_variant_iter_init(&it, props);
     while (g_variant_iter_next(&it, "{&sv}", &key, &v)) {
@@ -122,10 +134,15 @@ static void imsd_link_update_reg(ImsdLink *link, GVariant *props)
             link->registered = !g_strcmp0(g_variant_get_string(v, NULL), "registered");
         else if (!strcmp(key, "Voice"))
             link->voice = g_variant_get_boolean(v);
+        else if (!strcmp(key, "Bearer"))
+            link->cellular = !g_strcmp0(g_variant_get_string(v, NULL), "cellular");
         g_variant_unref(v);
     }
-    if (old != (link->registered && link->voice)) {
-        DBG("imsd %s", link->registered && link->voice ? "registered for voice" :
+    /* the state signal: binder_ims_reg reads the state and the technology */
+    if (old != imsd_link_technology(link)) {
+        DBG("imsd %s", link->registered && link->voice ?
+            (link->cellular ? "registered for voice over LTE" :
+                              "registered for voice over Wi-Fi") :
             "not registered for voice");
         if (link->ims)
             imsd_ims_changed(link->ims);
@@ -227,7 +244,7 @@ static void imsd_vanished(GDBusConnection *c, const char *name, gpointer data)
         return;
     DBG("luneos-imsd is gone");
     link->present = FALSE;
-    link->registered = link->voice = FALSE;
+    link->registered = link->voice = link->cellular = FALSE;
     if (link->ims)
         imsd_ims_changed(link->ims);
     if (had_calls) {
@@ -320,6 +337,12 @@ static BINDER_EXT_IMS_STATE imsd_ims_get_state(BinderExtIms *ext)
                                            : BINDER_EXT_IMS_STATE_NOT_REGISTERED;
 }
 
+static BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY
+imsd_ims_get_registration_technology(BinderExtIms *ext)
+{
+    return imsd_link_technology(IMSD_IMS(ext)->link);
+}
+
 typedef struct {
     BinderExtIms *ext;
     BinderExtImsResultFunc complete;
@@ -390,6 +413,7 @@ static void imsd_ims_iface_init(BinderExtImsInterface *iface)
     iface->flags |= BINDER_EXT_IMS_INTERFACE_FLAG_VOICE_SUPPORT;
     iface->version = BINDER_EXT_IMS_INTERFACE_VERSION;
     iface->get_state = imsd_ims_get_state;
+    iface->get_registration_technology = imsd_ims_get_registration_technology;
     iface->set_registration = imsd_ims_set_registration;
     iface->cancel = imsd_ims_cancel;
     iface->add_state_handler = imsd_ims_add_state_handler;
