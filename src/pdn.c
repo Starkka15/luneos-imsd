@@ -3,14 +3,17 @@
  *
  * imsd uses the modem's context of type "ims" (adding one with the IMS APN
  * if there is none) and activates it while the modem is attached on LTE.
- * Once it is active with an IPv4 address, its interface is set up here
- * (netcfg.c) and the environment handed up; when it goes, or LTE does,
+ * Once it is active with an address, IPv4 or IPv6, its interface is set
+ * up here (netcfg.c) and the environment handed up; when it goes, or LTE does,
  * that is handed up too. oFono is read again every few seconds and
  * whenever it signals a change, so a missed signal costs no more than a
  * few seconds.
  *
  * The P-CSCF comes from the context's settings when oFono publishes one
- * there (ProxyCSCF), else from configuration.
+ * there (ProxyCSCF). Else, on an IPv6 PDN, from DHCPv6 (dhcp6.c), asked
+ * once per activation; configured IPv6 ones are used only when that has
+ * no answer, and asked again a few minutes later. An IPv4 PDN takes the
+ * configured ones.
  *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
@@ -22,6 +25,7 @@
 #define OFONO "org.ofono"
 #define POLL_S 5
 #define CALL_MS 10000
+#define DHCP6_RETRY_S 300
 
 struct _ImsPdn {
     GDBusConnection *bus;
@@ -42,9 +46,93 @@ struct _ImsPdn {
     gboolean attached;
     ImsCell cell;
     ImsEnv *env;                      /* handed up, interface set up */
+    /* DHCPv6 for the P-CSCF of an IPv6 PDN */
+    ImsDhcp6 *dhcp6;                  /* asking */
+    char *dhcp6_for;                  /* "interface address" it is for */
+    char **found;                     /* its answer */
+    gboolean dhcp6_failed;            /* no answer: configured ones then */
+    gint64 dhcp6_retry;               /* ask again from then */
 };
 
 static void refresh(ImsPdn *pdn);
+
+static void dhcp6_reset(ImsPdn *pdn)
+{
+    g_clear_pointer(&pdn->dhcp6, ims_dhcp6_free);
+    g_clear_pointer(&pdn->dhcp6_for, g_free);
+    g_clear_pointer(&pdn->found, g_strfreev);
+    pdn->dhcp6_failed = FALSE;
+    pdn->dhcp6_retry = 0;
+}
+
+static void dhcp6_done(ImsDhcp6 *q, char **addrs, gpointer data)
+{
+    ImsPdn *pdn = data;
+
+    pdn->dhcp6 = NULL;
+    ims_dhcp6_free(q);
+    if (addrs) {
+        g_autofree char *list = g_strjoinv(" ", addrs);
+
+        g_message("DHCPv6: P-CSCF %s", list);
+        g_strfreev(pdn->found);
+        pdn->found = addrs;
+    } else {
+        g_message("DHCPv6: no P-CSCF from the network");
+        pdn->dhcp6_failed = TRUE;
+        pdn->dhcp6_retry = g_get_monotonic_time() + (gint64)DHCP6_RETRY_S * G_USEC_PER_SEC;
+    }
+    refresh(pdn);
+}
+
+/* "interface address" of an IPv6 PDN's settings, NULL if it has none */
+static char *pdn6_key(GVariant *settings6)
+{
+    const char *iface = NULL, *addr = NULL;
+
+    if (!settings6 || !g_variant_lookup(settings6, "Interface", "&s", &iface) ||
+        !g_variant_lookup(settings6, "Address", "&s", &addr) || !*iface || !*addr)
+        return NULL;
+    return g_strdup_printf("%s %s", iface, addr);
+}
+
+/* the P-CSCFs to fall back on, when the context has none: DHCPv6's, and
+ * the configured IPv4 ones; the configured IPv6 ones only once DHCPv6 has
+ * had its chance */
+static char **fallback_pcscfs(ImsPdn *pdn, gboolean v6)
+{
+    GPtrArray *l = g_ptr_array_new();
+
+    for (char **f = pdn->found; f && *f; f++)
+        g_ptr_array_add(l, g_strdup(*f));
+    for (char **c = pdn->pcscf; c && *c; c++)
+        if (!v6 || pdn->dhcp6_failed || ims_addr_family(*c) != AF_INET6)
+            g_ptr_array_add(l, g_strdup(*c));
+    g_ptr_array_add(l, NULL);
+    return (char **)g_ptr_array_free(l, FALSE);
+}
+
+/* an IPv6 PDN with no P-CSCF yet: ask, unless asking or asked lately */
+static void dhcp6_ask(ImsPdn *pdn, GVariant *settings6)
+{
+    const char *iface = NULL;
+    GError *e = NULL;
+
+    if (pdn->dhcp6 || pdn->found ||
+        (pdn->dhcp6_failed && g_get_monotonic_time() < pdn->dhcp6_retry))
+        return;
+    g_variant_lookup(settings6, "Interface", "&s", &iface);
+    pdn->dhcp6_failed = FALSE;
+    pdn->dhcp6 = ims_dhcp6_query(iface, dhcp6_done, pdn, &e);
+    if (!pdn->dhcp6) {
+        g_warning("DHCPv6 on %s: %s", iface, e->message);
+        g_error_free(e);
+        pdn->dhcp6_failed = TRUE;
+        pdn->dhcp6_retry = g_get_monotonic_time() + (gint64)DHCP6_RETRY_S * G_USEC_PER_SEC;
+        return;
+    }
+    g_message("DHCPv6: asking for the P-CSCF on %s", iface);
+}
 
 static void set_env(ImsPdn *pdn, ImsEnv *env)
 {
@@ -141,7 +229,7 @@ static void got_contexts(GObject *src, GAsyncResult *res, gpointer data)
     g_autoptr(GVariant) list = v ? g_variant_get_child_value(v, 0) : NULL;
     g_autofree char *path = NULL;
     gboolean active = FALSE;
-    GVariant *settings = NULL;
+    GVariant *settings = NULL, *settings6 = NULL;
     GError *e = NULL;
     ImsEnv *env = NULL;
 
@@ -149,7 +237,7 @@ static void got_contexts(GObject *src, GAsyncResult *res, gpointer data)
         return;
     if (v)
         g_variant_unref(v);
-    if (!ims_pdn_find(list, &path, &active, &settings)) {
+    if (!ims_pdn_find(list, &path, &active, &settings, &settings6)) {
         if (list && !pdn->added) {
             pdn->added = TRUE;
             call(pdn, pdn->modem, "org.ofono.ConnectionManager", "AddContext",
@@ -161,14 +249,30 @@ static void got_contexts(GObject *src, GAsyncResult *res, gpointer data)
              g_variant_new("(sv)", "Active", g_variant_new_boolean(TRUE)), NULL,
              set_done);
     } else if (active && pdn->on_lte) {
-        env = ims_env_from_pdn(settings, (const char *const *)pdn->pcscf, &e);
-        if (!env) {
-            g_message("IMS PDN not usable: %s", e->message);
-            g_error_free(e);
+        g_autofree char *key = pdn6_key(settings6);
+        g_auto(GStrv) fallback = NULL;
+
+        /* a new activation, or another address: ask again */
+        if (g_strcmp0(key, pdn->dhcp6_for)) {
+            dhcp6_reset(pdn);
+            pdn->dhcp6_for = g_steal_pointer(&key);
         }
+        fallback = fallback_pcscfs(pdn, pdn->dhcp6_for != NULL);
+        env = ims_env_from_pdn(settings, settings6, (const char *const *)fallback, &e);
+        if (!env && pdn->dhcp6_for && g_error_matches(e, G_IO_ERROR, G_IO_ERROR_NOT_FOUND)) {
+            g_debug("IMS PDN: %s", e->message);
+            dhcp6_ask(pdn, settings6);
+        } else if (!env) {
+            g_message("IMS PDN not usable: %s", e->message);
+        }
+        g_clear_error(&e);
     }
+    if (!active || !pdn->on_lte)
+        dhcp6_reset(pdn);
     if (settings)
         g_variant_unref(settings);
+    if (settings6)
+        g_variant_unref(settings6);
     set_env(pdn, env);
     round_done(pdn);
 }
@@ -319,6 +423,7 @@ void ims_pdn_free(ImsPdn *pdn)
     g_cancellable_cancel(pdn->cancel);
     g_source_remove(pdn->poll);
     g_dbus_connection_signal_unsubscribe(pdn->bus, pdn->sub);
+    dhcp6_reset(pdn);
     if (pdn->env) {
         ims_netcfg_down(pdn->env);
         ims_env_free(pdn->env);

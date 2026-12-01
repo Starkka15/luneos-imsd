@@ -13,9 +13,45 @@
 
 static gboolean is_ipv4(const char *s)
 {
-    struct in_addr a;
+    return ims_addr_family(s) == AF_INET;
+}
 
-    return s && inet_pton(AF_INET, s, &a) == 1;
+int ims_addr_family(const char *s)
+{
+    struct in6_addr a;
+
+    if (!s)
+        return 0;
+    if (inet_pton(AF_INET, s, &a) == 1)
+        return AF_INET;
+    if (inet_pton(AF_INET6, s, &a) == 1)
+        return AF_INET6;
+    return 0;
+}
+
+char *ims_sip_host(const char *addr)
+{
+    if (ims_addr_family(addr) == AF_INET6)
+        return g_strdup_printf("[%s]", addr);
+    return g_strdup(addr);
+}
+
+gboolean ims_sip_host_is(const char *host, const char *addr)
+{
+    struct in6_addr a, b;
+    g_autofree char *bare = NULL;
+    gsize n;
+
+    if (!host || !addr)
+        return FALSE;
+    n = strlen(host);
+    if (n > 2 && host[0] == '[' && host[n - 1] == ']')
+        host = bare = g_strndup(host + 1, n - 2);
+    if (ims_addr_family(addr) != AF_INET6)
+        return !strcmp(host, addr);
+    /* IPv6 has many spellings of one address */
+    return inet_pton(AF_INET6, host, &a) == 1 && inet_pton(AF_INET6, addr, &b) == 1 &&
+           !memcmp(&a, &b, sizeof(a));
 }
 
 ImsEnv *ims_env_parse(const char *text, GError **error)
@@ -104,6 +140,7 @@ ImsEnv *ims_env_copy(const ImsEnv *env)
     c->iface = g_strdup(env->iface);
     c->gateway = g_strdup(env->gateway);
     c->prefix = env->prefix;
+    c->addr_added = env->addr_added;
     return c;
 }
 
@@ -123,12 +160,35 @@ static guint netmask_prefix(const char *mask)
     return m ? 32 : n;                  /* not contiguous: a host */
 }
 
-ImsEnv *ims_env_from_pdn(GVariant *settings, const char *const *pcscf, GError **error)
+/* the P-CSCFs of the address's family: the context's own, else the
+ * configured or discovered ones */
+static void take_pcscfs(ImsEnv *env, int family, const char *const *own,
+                        const char *const *other)
+{
+    for (int pass = 0; pass < 2 && !env->n_pcscf; pass++)
+        for (const char *const *l = pass ? other : own;
+             l && *l && env->n_pcscf < IMSD_MAX_PCSCF; l++)
+            if (ims_addr_family(*l) == family)
+                env->pcscf[env->n_pcscf++] = g_strdup(*l);
+}
+
+static gboolean global_ipv6(const char *s)
+{
+    struct in6_addr a;
+
+    return s && inet_pton(AF_INET6, s, &a) == 1 && !IN6_IS_ADDR_LINKLOCAL(&a) &&
+           !IN6_IS_ADDR_MULTICAST(&a) && !IN6_IS_ADDR_UNSPECIFIED(&a) &&
+           !IN6_IS_ADDR_LOOPBACK(&a);
+}
+
+ImsEnv *ims_env_from_pdn(GVariant *settings, GVariant *settings6, const char *const *pcscf,
+                         GError **error)
 {
     ImsEnv *env = g_new0(ImsEnv, 1);
     const char *iface = NULL, *addr = NULL, *method = NULL, *gw = NULL, *mask = NULL;
-    g_autofree const char **proxies = NULL;
-    const char *const *list;
+    const char *iface6 = NULL, *addr6 = NULL;
+    guint8 plen6 = 64;
+    g_autofree const char **proxies = NULL, **proxies6 = NULL;
 
     env->bearer = IMS_BEARER_LTE;
     if (settings) {
@@ -139,26 +199,42 @@ ImsEnv *ims_env_from_pdn(GVariant *settings, const char *const *pcscf, GError **
         g_variant_lookup(settings, "Netmask", "&s", &mask);
         g_variant_lookup(settings, "ProxyCSCF", "^a&s", &proxies);
     }
-    list = proxies && proxies[0] ? (const char *const *)proxies : pcscf;
-    for (; list && *list && env->n_pcscf < IMSD_MAX_PCSCF; list++)
-        if (is_ipv4(*list))
-            env->pcscf[env->n_pcscf++] = g_strdup(*list);
-    if (!iface || !*iface || g_strcmp0(method, "static") || !is_ipv4(addr)) {
+    if (settings6) {
+        g_variant_lookup(settings6, "Interface", "&s", &iface6);
+        g_variant_lookup(settings6, "Address", "&s", &addr6);
+        g_variant_lookup(settings6, "PrefixLength", "y", &plen6);
+        g_variant_lookup(settings6, "ProxyCSCF", "^a&s", &proxies6);
+    }
+    if (iface && *iface && !g_strcmp0(method, "static") && is_ipv4(addr)) {
+        /* IPv4 where the PDN has it */
+        take_pcscfs(env, AF_INET, (const char *const *)proxies, pcscf);
+        env->iface = g_strdup(iface);
+        env->vip = g_strdup(addr);
+        env->gateway = is_ipv4(gw) ? g_strdup(gw) : NULL;
+        env->prefix = netmask_prefix(mask);
+    } else if (iface6 && *iface6 && global_ipv6(addr6)) {
+        /* An IPv6-only PDN (Odido's). No gateway: the IMS PDN is a
+         * point-to-point link (rmnet, ccmni) where a route out of the
+         * interface reaches the network, and the gateway oFono gives is a
+         * link-local one that changes with every activation. */
+        take_pcscfs(env, AF_INET6, (const char *const *)proxies6, pcscf);
+        env->iface = g_strdup(iface6);
+        env->vip = g_strdup(addr6);
+        env->prefix = plen6 && plen6 <= 128 ? plen6 : 64;
+    } else {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                    "the IMS PDN has no IPv4 address (IPv6 is not handled yet)");
+                    "the IMS PDN has no usable address");
         ims_env_free(env);
         return NULL;
     }
     if (!env->n_pcscf) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
-                    "no P-CSCF for the IMS PDN");
+        /* NOT_FOUND: the PDN is there, its P-CSCF is not (yet) known */
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                    "no %s P-CSCF for the IMS PDN",
+                    ims_addr_family(env->vip) == AF_INET6 ? "IPv6" : "IPv4");
         ims_env_free(env);
         return NULL;
     }
-    env->iface = g_strdup(iface);
-    env->vip = g_strdup(addr);
-    env->gateway = is_ipv4(gw) ? g_strdup(gw) : NULL;
-    env->prefix = netmask_prefix(mask);
     return env;
 }
 
@@ -196,7 +272,7 @@ gboolean ims_cell_from_netreg(GVariant *props, ImsCell *cell)
 }
 
 gboolean ims_pdn_find(GVariant *contexts, char **path, gboolean *active,
-                      GVariant **settings)
+                      GVariant **settings, GVariant **settings6)
 {
     GVariantIter it;
     const char *p;
@@ -205,6 +281,7 @@ gboolean ims_pdn_find(GVariant *contexts, char **path, gboolean *active,
     *path = NULL;
     *active = FALSE;
     *settings = NULL;
+    *settings6 = NULL;
     if (!contexts)
         return FALSE;
     g_variant_iter_init(&it, contexts);
@@ -216,6 +293,8 @@ gboolean ims_pdn_find(GVariant *contexts, char **path, gboolean *active,
             *path = g_strdup(p);
             g_variant_lookup(props, "Active", "b", active);
             *settings = g_variant_lookup_value(props, "Settings", G_VARIANT_TYPE("a{sv}"));
+            *settings6 = g_variant_lookup_value(props, "IPv6.Settings",
+                                                G_VARIANT_TYPE("a{sv}"));
             g_variant_unref(props);
             return TRUE;
         }

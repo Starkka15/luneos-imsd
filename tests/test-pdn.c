@@ -1,0 +1,532 @@
+/*
+ * The LTE IMS PDN (pdn.c) against a fake oFono on a private bus: an
+ * IPv6-only context as Odido's, its P-CSCF from the context, from DHCPv6
+ * (faked here) or from configuration, and what is handed up when the
+ * context changes
+ *
+ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "imsd.h"
+
+#include <string.h>
+
+#define CTX "/ril_0/context4"
+
+/* ------------------------------------------------------- the fake oFono */
+
+static GMutex lock;                /* the context: the fake runs in its own thread */
+static struct {
+    gboolean active;
+    char *addr6;                   /* NULL: no IPv6.Settings */
+    char *proxy6;                  /* ProxyCSCF in IPv6.Settings, or NULL */
+    char *addr4;                   /* an IPv4 address in Settings, or NULL */
+    guint activations;             /* SetProperty Active true seen */
+    guint rounds;                  /* GetContexts answered */
+} ctx;
+
+static GThread *fake_thread;
+static GMainLoop *fake_loop;
+static GDBusConnection *fake_conn;
+static GTestDBus *test_bus;
+static gboolean fake_ready;
+static GCond ready_cond;
+
+static const char fake_xml[] =
+    "<node>"
+    " <interface name='org.ofono.Manager'>"
+    "  <method name='GetModems'><arg type='a(oa{sv})' direction='out'/></method>"
+    " </interface>"
+    " <interface name='org.ofono.NetworkRegistration'>"
+    "  <method name='GetProperties'><arg type='a{sv}' direction='out'/></method>"
+    " </interface>"
+    " <interface name='org.ofono.ConnectionManager'>"
+    "  <method name='GetProperties'><arg type='a{sv}' direction='out'/></method>"
+    "  <method name='GetContexts'><arg type='a(oa{sv})' direction='out'/></method>"
+    " </interface>"
+    " <interface name='org.ofono.ConnectionContext'>"
+    "  <method name='SetProperty'><arg type='s' direction='in'/>"
+    "   <arg type='v' direction='in'/></method>"
+    " </interface>"
+    "</node>";
+
+static GVariant *contexts(void)
+{
+    GVariantBuilder b, p, s4, s6;
+
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a(oa{sv})"));
+    g_variant_builder_init(&p, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&p, "{sv}", "Type", g_variant_new_string("ims"));
+    g_variant_builder_add(&p, "{sv}", "Active", g_variant_new_boolean(ctx.active));
+    if (ctx.active) {
+        /* Odido's: IPv4 settings with no address */
+        g_variant_builder_init(&s4, G_VARIANT_TYPE("a{sv}"));
+        g_variant_builder_add(&s4, "{sv}", "Interface", g_variant_new_string("rmnet1"));
+        g_variant_builder_add(&s4, "{sv}", "Method", g_variant_new_string("static"));
+        if (ctx.addr4) {
+            g_variant_builder_add(&s4, "{sv}", "Address", g_variant_new_string(ctx.addr4));
+            g_variant_builder_add(&s4, "{sv}", "Netmask",
+                                  g_variant_new_string("255.255.255.0"));
+        }
+        g_variant_builder_add(&p, "{sv}", "Settings", g_variant_builder_end(&s4));
+        if (ctx.addr6) {
+            g_variant_builder_init(&s6, G_VARIANT_TYPE("a{sv}"));
+            g_variant_builder_add(&s6, "{sv}", "Interface", g_variant_new_string("rmnet1"));
+            g_variant_builder_add(&s6, "{sv}", "Address", g_variant_new_string(ctx.addr6));
+            g_variant_builder_add(&s6, "{sv}", "PrefixLength", g_variant_new_byte(64));
+            g_variant_builder_add(&s6, "{sv}", "Gateway",
+                                  g_variant_new_string("fe80::a1:b2ff:fec3:d4e5"));
+            if (ctx.proxy6) {
+                const char *l[] = { ctx.proxy6, NULL };
+
+                g_variant_builder_add(&s6, "{sv}", "ProxyCSCF", g_variant_new_strv(l, -1));
+            }
+            g_variant_builder_add(&p, "{sv}", "IPv6.Settings", g_variant_builder_end(&s6));
+        }
+    }
+    g_variant_builder_add(&b, "(o@a{sv})", CTX, g_variant_builder_end(&p));
+    return g_variant_new("(a(oa{sv}))", &b);
+}
+
+static void fake_method(GDBusConnection *c, const char *sender, const char *path,
+                        const char *iface, const char *method, GVariant *params,
+                        GDBusMethodInvocation *inv, gpointer data)
+{
+    GVariant *r = NULL;
+
+    (void)c; (void)sender; (void)path; (void)data;
+    g_mutex_lock(&lock);
+    if (!g_strcmp0(iface, "org.ofono.Manager")) {
+        r = g_variant_new_parsed("([(objectpath '/ril_0', {'Online': <true>})],)");
+    } else if (!g_strcmp0(iface, "org.ofono.NetworkRegistration")) {
+        r = g_variant_new_parsed("({'Status': <'registered'>, 'Technology': <'lte'>,"
+                                 " 'MobileCountryCode': <'204'>, 'MobileNetworkCode': <'16'>,"
+                                 " 'LocationAreaCode': <uint16 1>, 'CellId': <uint32 2>},)");
+    } else if (!g_strcmp0(iface, "org.ofono.ConnectionManager") &&
+               !g_strcmp0(method, "GetProperties")) {
+        r = g_variant_new_parsed("({'Attached': <true>},)");
+    } else if (!g_strcmp0(iface, "org.ofono.ConnectionManager")) {
+        ctx.rounds++;
+        r = contexts();
+    } else if (!g_strcmp0(iface, "org.ofono.ConnectionContext")) {
+        const char *name;
+        g_autoptr(GVariant) v = NULL;
+
+        g_variant_get(params, "(&sv)", &name, &v);
+        if (!g_strcmp0(name, "Active") && g_variant_get_boolean(v))
+            ctx.activations++;
+        r = g_variant_new("()");
+    }
+    g_mutex_unlock(&lock);
+    g_dbus_method_invocation_return_value(inv, r);
+}
+
+static const GDBusInterfaceVTable fake_vtable = { fake_method, NULL, NULL, { 0 } };
+
+static gpointer fake_main(gpointer data)
+{
+    GMainContext *mc = g_main_context_new();
+    GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(fake_xml, NULL);
+    /* the Manager on /, the modem's on /ril_0, the context's on its path */
+    const char *paths[] = { "/", "/ril_0", "/ril_0", CTX };
+    GError *error = NULL;
+    GVariant *r;
+
+    (void)data;
+    g_main_context_push_thread_default(mc);
+    fake_conn = g_dbus_connection_new_for_address_sync(
+        g_test_dbus_get_bus_address(test_bus),
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+        G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION, NULL, NULL, &error);
+    g_assert_no_error(error);
+    for (int j = 0; info->interfaces[j]; j++) {
+        g_dbus_connection_register_object(fake_conn, paths[j], info->interfaces[j],
+                                          &fake_vtable, NULL, NULL, &error);
+        g_assert_no_error(error);
+    }
+    g_dbus_node_info_unref(info);
+    r = g_dbus_connection_call_sync(fake_conn, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                    "org.freedesktop.DBus", "RequestName",
+                                    g_variant_new("(su)", "org.ofono", 0),
+                                    G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE,
+                                    -1, NULL, &error);
+    g_assert_no_error(error);
+    g_variant_unref(r);
+    fake_loop = g_main_loop_new(mc, FALSE);
+    g_mutex_lock(&lock);
+    fake_ready = TRUE;
+    g_cond_signal(&ready_cond);
+    g_mutex_unlock(&lock);
+    g_main_loop_run(fake_loop);
+    g_main_loop_unref(fake_loop);
+    g_dbus_connection_close_sync(fake_conn, NULL, NULL);
+    g_object_unref(fake_conn);
+    g_main_context_pop_thread_default(mc);
+    g_main_context_unref(mc);
+    return NULL;
+}
+
+static void set_ctx(gboolean active, const char *addr6, const char *proxy6, const char *addr4)
+{
+    g_mutex_lock(&lock);
+    ctx.active = active;
+    g_free(ctx.addr6);
+    g_free(ctx.proxy6);
+    g_free(ctx.addr4);
+    ctx.addr6 = g_strdup(addr6);
+    ctx.proxy6 = g_strdup(proxy6);
+    ctx.addr4 = g_strdup(addr4);
+    g_mutex_unlock(&lock);
+}
+
+/* the context changed: oFono's PropertyChanged */
+static void ctx_changed(void)
+{
+    GError *error = NULL;
+
+    g_dbus_connection_emit_signal(fake_conn, NULL, CTX, "org.ofono.ConnectionContext",
+                                  "PropertyChanged",
+                                  g_variant_new("(sv)", "Settings", g_variant_new("a{sv}", NULL)),
+                                  &error);
+    g_assert_no_error(error);
+    g_dbus_connection_flush_sync(fake_conn, NULL, &error);
+    g_assert_no_error(error);
+}
+
+static GDBusConnection *client(void)
+{
+    GError *error = NULL;
+    GDBusConnection *c = g_dbus_connection_new_for_address_sync(
+        g_test_dbus_get_bus_address(test_bus),
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+        G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION, NULL, NULL, &error);
+
+    g_assert_no_error(error);
+    return c;
+}
+
+/* ------------------------------------------- fake DHCPv6 and interfaces */
+
+static struct {
+    guint queries, freed;
+    char *iface;
+    ImsDhcp6Func done;
+    gpointer data;
+    gboolean pending;
+} dh;
+
+static int fake_query;              /* its address is the handle */
+
+ImsDhcp6 *ims_dhcp6_query(const char *iface, ImsDhcp6Func done, gpointer user_data,
+                          GError **error)
+{
+    (void)error;
+    dh.queries++;
+    g_free(dh.iface);
+    dh.iface = g_strdup(iface);
+    dh.done = done;
+    dh.data = user_data;
+    dh.pending = TRUE;
+    return (ImsDhcp6 *)&fake_query;
+}
+
+void ims_dhcp6_free(ImsDhcp6 *q)
+{
+    g_assert_true(q == (ImsDhcp6 *)&fake_query);
+    dh.freed++;
+    dh.pending = FALSE;
+}
+
+/* the network answers: addrs NULL-terminated, or NULL for no answer */
+static void dhcp6_answer(const char *const *addrs)
+{
+    g_assert_true(dh.pending);
+    dh.done((ImsDhcp6 *)&fake_query, g_strdupv((char **)addrs), dh.data);
+}
+
+static guint ups, downs;
+
+gboolean ims_netcfg_up(ImsEnv *env, GError **error)
+{
+    (void)env; (void)error;
+    ups++;
+    return TRUE;
+}
+
+void ims_netcfg_down(const ImsEnv *env)
+{
+    (void)env;
+    downs++;
+}
+
+/* ------------------------------------------------------------ the PDN */
+
+static guint changes;
+static ImsEnv *last;                /* as handed up, NULL if down */
+
+static void changed(ImsPdn *pdn, const ImsEnv *env, gpointer data)
+{
+    (void)pdn; (void)data;
+    changes++;
+    ims_env_free(last);
+    last = env ? ims_env_copy(env) : NULL;
+}
+
+static void run_until(gboolean (*cond)(guint), guint arg)
+{
+    /* long: under TSan on a loaded machine a round takes a while */
+    gint64 end = g_get_monotonic_time() + (gint64)20 * G_USEC_PER_SEC;
+
+    while (!cond(arg) && g_get_monotonic_time() < end)
+        g_main_context_iteration(NULL, FALSE) || (g_usleep(1000), TRUE);
+    g_assert_true(cond(arg));
+}
+
+static gboolean changes_reach(guint n) { return changes >= n; }
+static gboolean queries_reach(guint n) { return dh.queries >= n; }
+
+static gboolean rounds_reach(guint n)
+{
+    guint r;
+
+    g_mutex_lock(&lock);
+    r = ctx.rounds;
+    g_mutex_unlock(&lock);
+    return r >= n;
+}
+
+/* a whole round of reading oFono done: pdn.c reads the contexts again only
+ * once the round before is over, so when a second read after a change
+ * has been answered, the first has been acted on */
+static void settle(void)
+{
+    guint n;
+
+    g_mutex_lock(&lock);
+    n = ctx.rounds;
+    g_mutex_unlock(&lock);
+    ctx_changed();
+    run_until(rounds_reach, n + 1);
+    ctx_changed();
+    run_until(rounds_reach, n + 2);
+}
+
+static ImsPdn *start(const char *const *pcscf)
+{
+    GDBusConnection *bus = client();
+    ImsPdn *pdn;
+
+    changes = ups = downs = 0;
+    g_clear_pointer(&last, ims_env_free);
+    g_free(dh.iface);
+    memset(&dh, 0, sizeof(dh));
+    pdn = ims_pdn_new(bus, NULL, "ims", pcscf, changed, NULL, NULL);
+    g_object_unref(bus);
+    return pdn;
+}
+
+static void stop(ImsPdn *pdn)
+{
+    ims_pdn_free(pdn);
+    g_clear_pointer(&last, ims_env_free);
+    while (g_main_context_iteration(NULL, FALSE))
+        ;
+}
+
+/* the context's own P-CSCF: no DHCPv6 */
+static void test_own_pcscf(void)
+{
+    ImsPdn *pdn;
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    g_assert_nonnull(last);
+    g_assert_cmpstr(last->vip, ==, "2001:db8:1:2::3");
+    g_assert_cmpstr(last->iface, ==, "rmnet1");
+    g_assert_cmpint(last->n_pcscf, ==, 1);
+    g_assert_cmpstr(last->pcscf[0], ==, "2001:db8::5");
+    g_assert_null(last->gateway);
+    g_assert_cmpuint(ups, ==, 1);
+    settle();
+    g_assert_cmpuint(dh.queries, ==, 0);
+    stop(pdn);
+    g_assert_cmpuint(downs, ==, 1);
+}
+
+/* none in the context: DHCPv6 first, before a configured IPv6 one */
+static void test_dhcp6_pcscf(void)
+{
+    static const char *const conf[] = { "10.9.9.9", "2001:db8::77", NULL };
+    static const char *const found[] = { "2001:db8:0:3120::66", "2001:db8:0:3220::66", NULL };
+    ImsPdn *pdn;
+
+    set_ctx(TRUE, "2001:db8:1:2::3", NULL, NULL);
+    pdn = start(conf);
+    run_until(queries_reach, 1);
+    g_assert_cmpstr(dh.iface, ==, "rmnet1");
+    settle();
+    /* nothing up while it asks, and asked once */
+    g_assert_null(last);
+    g_assert_cmpuint(ups, ==, 0);
+    g_assert_cmpuint(dh.queries, ==, 1);
+    dhcp6_answer(found);
+    run_until(changes_reach, 1);
+    g_assert_nonnull(last);
+    g_assert_cmpint(last->n_pcscf, ==, 2);
+    g_assert_cmpstr(last->pcscf[0], ==, "2001:db8:0:3120::66");
+    g_assert_cmpstr(last->pcscf[1], ==, "2001:db8:0:3220::66");
+    /* the same activation: not asked again, nothing handed up again */
+    ctx_changed();
+    settle();
+    g_assert_cmpuint(dh.queries, ==, 1);
+    g_assert_cmpuint(changes, ==, 1);
+
+    /* a new activation, a new address: down, and asked anew */
+    set_ctx(TRUE, "2001:db8:1:9::3", NULL, NULL);
+    ctx_changed();
+    run_until(queries_reach, 2);
+    run_until(changes_reach, 2);
+    g_assert_null(last);
+    g_assert_cmpuint(downs, ==, 1);
+    dhcp6_answer(found);
+    run_until(changes_reach, 3);
+    g_assert_cmpstr(last->vip, ==, "2001:db8:1:9::3");
+    g_assert_cmpstr(last->pcscf[0], ==, "2001:db8:0:3120::66");
+    stop(pdn);
+}
+
+/* no answer: the configured IPv6 one, and no asking again for a while */
+static void test_dhcp6_silent(void)
+{
+    static const char *const conf[] = { "10.9.9.9", "2001:db8::77", NULL };
+    ImsPdn *pdn;
+
+    set_ctx(TRUE, "2001:db8:1:2::3", NULL, NULL);
+    pdn = start(conf);
+    run_until(queries_reach, 1);
+    dhcp6_answer(NULL);
+    run_until(changes_reach, 1);
+    g_assert_cmpint(last->n_pcscf, ==, 1);
+    g_assert_cmpstr(last->pcscf[0], ==, "2001:db8::77");
+    ctx_changed();
+    settle();
+    g_assert_cmpuint(dh.queries, ==, 1);
+    stop(pdn);
+}
+
+/* no answer and nothing configured: down, and not asked in a loop */
+static void test_dhcp6_nothing(void)
+{
+    ImsPdn *pdn;
+
+    set_ctx(TRUE, "2001:db8:1:2::3", NULL, NULL);
+    pdn = start(NULL);
+    run_until(queries_reach, 1);
+    dhcp6_answer(NULL);
+    ctx_changed();
+    settle();
+    g_assert_null(last);
+    g_assert_cmpuint(ups, ==, 0);
+    g_assert_cmpuint(dh.queries, ==, 1);
+    stop(pdn);
+}
+
+/* the context goes while DHCPv6 asks: the query is dropped */
+static void test_dhcp6_context_gone(void)
+{
+    ImsPdn *pdn;
+
+    set_ctx(TRUE, "2001:db8:1:2::3", NULL, NULL);
+    pdn = start(NULL);
+    run_until(queries_reach, 1);
+    set_ctx(FALSE, NULL, NULL, NULL);
+    ctx_changed();
+    settle();
+    g_assert_false(dh.pending);
+    g_assert_cmpuint(dh.freed, ==, 1);
+    g_assert_null(last);
+    stop(pdn);
+    g_assert_cmpuint(dh.freed, ==, 1);
+}
+
+/* freed while DHCPv6 asks */
+static void test_dhcp6_freed(void)
+{
+    ImsPdn *pdn;
+
+    set_ctx(TRUE, "2001:db8:1:2::3", NULL, NULL);
+    pdn = start(NULL);
+    run_until(queries_reach, 1);
+    stop(pdn);
+    g_assert_false(dh.pending);
+    g_assert_cmpuint(dh.freed, ==, 1);
+}
+
+/* an IPv4 PDN: the configured IPv4 one, no DHCPv6 */
+static void test_ipv4(void)
+{
+    static const char *const conf[] = { "10.9.9.9", "2001:db8::77", NULL };
+    ImsPdn *pdn;
+
+    set_ctx(TRUE, NULL, NULL, "10.1.2.3");
+    pdn = start(conf);
+    run_until(changes_reach, 1);
+    g_assert_cmpstr(last->vip, ==, "10.1.2.3");
+    g_assert_cmpint(last->n_pcscf, ==, 1);
+    g_assert_cmpstr(last->pcscf[0], ==, "10.9.9.9");
+    settle();
+    g_assert_cmpuint(dh.queries, ==, 0);
+    stop(pdn);
+}
+
+/* an inactive context is activated */
+static void test_activates(void)
+{
+    ImsPdn *pdn;
+    guint before;
+
+    g_mutex_lock(&lock);
+    before = ctx.activations;
+    g_mutex_unlock(&lock);
+    set_ctx(FALSE, NULL, NULL, NULL);
+    pdn = start(NULL);
+    settle();
+    g_mutex_lock(&lock);
+    g_assert_cmpuint(ctx.activations, >, before);
+    g_mutex_unlock(&lock);
+    g_assert_cmpuint(dh.queries, ==, 0);
+    stop(pdn);
+}
+
+int main(int argc, char **argv)
+{
+    int r;
+
+    g_test_init(&argc, &argv, NULL);
+    test_bus = g_test_dbus_new(G_TEST_DBUS_NONE);
+    g_test_dbus_up(test_bus);
+    fake_thread = g_thread_new("fake-ofono", fake_main, NULL);
+    g_mutex_lock(&lock);
+    while (!fake_ready)
+        g_cond_wait(&ready_cond, &lock);
+    g_mutex_unlock(&lock);
+
+    g_test_add_func("/pdn/own-pcscf", test_own_pcscf);
+    g_test_add_func("/pdn/dhcp6-pcscf", test_dhcp6_pcscf);
+    g_test_add_func("/pdn/dhcp6-silent", test_dhcp6_silent);
+    g_test_add_func("/pdn/dhcp6-nothing", test_dhcp6_nothing);
+    g_test_add_func("/pdn/dhcp6-context-gone", test_dhcp6_context_gone);
+    g_test_add_func("/pdn/dhcp6-freed", test_dhcp6_freed);
+    g_test_add_func("/pdn/ipv4", test_ipv4);
+    g_test_add_func("/pdn/activates", test_activates);
+    r = g_test_run();
+
+    g_main_loop_quit(fake_loop);
+    g_thread_join(fake_thread);
+    g_test_dbus_down(test_bus);
+    g_object_unref(test_bus);
+    set_ctx(FALSE, NULL, NULL, NULL);
+    g_free(dh.iface);
+    return r;
+}

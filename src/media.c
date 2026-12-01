@@ -249,7 +249,8 @@ ImsMedia *ims_media_new(const char *vip, GError **error)
     }
     m->vip = g_strdup(vip);
     m->dtmf_pt = -1;
-    m->sock = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_DATAGRAM,
+    /* IPv4 or IPv6, as our address on the bearer is */
+    m->sock = g_socket_new(g_inet_address_get_family(ia), G_SOCKET_TYPE_DATAGRAM,
                            G_SOCKET_PROTOCOL_UDP, error);
     for (int tries = 0; m->sock && tries < 16 && !m->port; tries++) {
         guint16 port = (guint16)(g_random_int_range(RTP_PORT_MIN / 2, RTP_PORT_MAX / 2) * 2);
@@ -307,11 +308,12 @@ gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
      * address is set as a property, not parsed */
     {
         GInetAddress *ia = remote->addr ? g_inet_address_new_from_string(remote->addr) : NULL;
-        gboolean v4 = ia && g_inet_address_get_family(ia) == G_SOCKET_FAMILY_IPV4;
+        /* the far end's address of our socket's family */
+        gboolean fam = ia && g_inet_address_get_family(ia) == g_socket_get_family(m->sock);
 
         if (ia)
             g_object_unref(ia);
-        if (!v4 || !remote->port || remote->pt < 0 || remote->pt > 127 ||
+        if (!fam || !remote->port || remote->pt < 0 || remote->pt > 127 ||
             remote->dtmf_pt > 127 || (remote->clock != 8000 && remote->clock != 16000) ||
             (!wb && g_strcmp0(remote->codec, "AMR"))) {
             g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,

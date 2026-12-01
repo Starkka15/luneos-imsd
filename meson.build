@@ -25,11 +25,11 @@ ofono = dependency('ofono', required : get_option('ofono_plugin'))
 binderext = dependency('libofonobinderpluginext', required : get_option('ofono_plugin'))
 with_plugin = ofono.found() and binderext.found()
 
-core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c', 'src/rp.c', 'src/netcfg.c',
+core = static_library('imsdcore', 'src/addr.c', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c', 'src/rp.c', 'src/netcfg.c',
   dependencies : [glib, gio])
 
 executable('luneos-imsd',
-  'src/main.c', 'src/ofono.c', 'src/pdn.c', 'src/reg.c', 'src/sms.c', 'src/transport.c', 'src/xfrm.c',
+  'src/main.c', 'src/dhcp6.c', 'src/ofono.c', 'src/pdn.c', 'src/reg.c', 'src/sms.c', 'src/transport.c', 'src/xfrm.c',
   'src/call.c', 'src/media.c', 'src/audiod.c',
   c_args : with_plugin ? ['-DIMSD_OFONO_PLUGIN=1'] : [],
   link_with : [core, aec],
@@ -94,6 +94,22 @@ test_reg = executable('test-reg', 'tests/test-reg.c', 'src/reg.c',
   link_with : core, dependencies : [glib, gio, osip],
   include_directories : include_directories('src'))
 test('reg', test_reg)
+
+# IPv6 on the IMS PDN: DHCPv6 against a fake server (retransmitting
+# quickly), the XFRM messages, SIP sockets on ::1, SDP
+test_net = executable('test-net', 'tests/test-net.c', 'src/dhcp6.c', 'src/transport.c',
+  'src/xfrm.c',
+  c_args : '-DDHCP6_IRT_MS=20',
+  link_with : core, dependencies : [glib, gio],
+  include_directories : include_directories('src'))
+test('net', test_net)
+
+# the LTE IMS PDN against a fake oFono (needs dbus-daemon), DHCPv6 and
+# the interface set-up faked
+test_pdn = executable('test-pdn', 'tests/test-pdn.c', 'src/pdn.c',
+  link_with : core, dependencies : [glib, gio],
+  include_directories : include_directories('src'))
+test('pdn', test_pdn)
 
 # the SIM through a fake oFono on a private bus (needs dbus-daemon)
 test_ofono = executable('test-ofono', 'tests/test-ofono.c', 'src/ofono.c',

@@ -602,10 +602,11 @@ static char *build_request(Call *c, const char *method, const char *ruri,
     ImsReg *reg = c->calls->reg;
     GString *m = g_string_new(NULL);
     g_autofree char *b = branch ? NULL : ims_random_token(8);
+    g_autofree char *host = ims_sip_host(ims_reg_vip(reg));
 
     g_string_append_printf(m, "%s %s SIP/2.0\r\n", method, ruri);
     g_string_append_printf(m, "Via: SIP/2.0/TCP %s:%u;branch=z9hG4bK%s;rport\r\n",
-                           ims_reg_vip(reg), ims_reg_port_us(reg), branch ? branch : b);
+                           host, ims_reg_port_us(reg), branch ? branch : b);
     g_string_append(m, "Max-Forwards: 70\r\n");
     if (route)
         g_string_append_printf(m, "Route: %s\r\n", route);

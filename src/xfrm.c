@@ -9,6 +9,10 @@
  * against the same two templates. Over the LTE IMS PDN (no tunnel reqid)
  * a policy has the transport template alone.
  *
+ * Our address and the P-CSCF's are IPv4 or IPv6, as the bearer gives
+ * (Odido's IMS PDN is IPv6 only); the ePDG tunnel's outer ones are
+ * whatever the tunnel is.
+ *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -43,7 +47,7 @@ static void nl_attr(NlMsg *m, unsigned short type, const void *data, gsize len)
     m->nh->nlmsg_len = (__u32)(NLMSG_ALIGN(m->nh->nlmsg_len) + NLA_ALIGN(alen));
 }
 
-static int nl_talk(struct nlmsghdr *nh, GError **error)
+static int nl_send(struct nlmsghdr *nh, GError **error)
 {
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_XFRM);
     struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
@@ -84,21 +88,38 @@ out:
     return ret;
 }
 
-static gboolean addr4(const char *s, xfrm_address_t *a)
+static ImsXfrmSender sender = nl_send;
+
+void ims_xfrm_set_sender(ImsXfrmSender send)
 {
+    sender = send ? send : nl_send;
+}
+
+static int nl_talk(struct nlmsghdr *nh, GError **error)
+{
+    return sender(nh, error);
+}
+
+/* the address, and its family (0 if it is none) */
+static int addr(const char *s, xfrm_address_t *a)
+{
+    int fam = ims_addr_family(s);
+
     memset(a, 0, sizeof(*a));
-    return inet_pton(AF_INET, s, &a->a4) == 1;
+    if (fam == AF_INET)
+        inet_pton(AF_INET, s, &a->a4);
+    else if (fam == AF_INET6)
+        inet_pton(AF_INET6, s, a->a6);
+    return fam;
 }
 
 static void selector(struct xfrm_selector *sel, const char *src, guint16 sport,
                      const char *dst, guint16 dport, guint8 proto)
 {
     memset(sel, 0, sizeof(*sel));
-    addr4(src, &sel->saddr);
-    addr4(dst, &sel->daddr);
-    sel->family = AF_INET;
-    sel->prefixlen_s = 32;
-    sel->prefixlen_d = 32;
+    sel->family = (guint16)addr(src, &sel->saddr);
+    addr(dst, &sel->daddr);
+    sel->prefixlen_s = sel->prefixlen_d = sel->family == AF_INET6 ? 128 : 32;
     sel->proto = proto;
     if (sport) {
         sel->sport = htons(sport);
@@ -141,13 +162,12 @@ static gboolean add_sa(ImsSaSet *set, const char *src, const char *dst,
     m.nh->nlmsg_flags = NLM_F_CREATE | NLM_F_EXCL;
     sa = NLMSG_DATA(m.nh);
     selector(&sa->sel, src, 0, dst, 0, 0);
-    addr4(dst, &sa->id.daddr);
+    addr(dst, &sa->id.daddr);
     sa->id.spi = htonl(spi);
     sa->id.proto = IPPROTO_ESP;
-    addr4(src, &sa->saddr);
+    sa->family = (guint16)addr(src, &sa->saddr);
     lifetime_inf(&sa->lft);
     sa->reqid = reqid;
-    sa->family = AF_INET;
     sa->mode = XFRM_MODE_TRANSPORT;
 
     /* TS 33.203 Annex I: HMAC-SHA-1-96 keyed with IK extended by 32 zero bits */
@@ -191,9 +211,8 @@ static void del_sa(const char *dst, guint32 spi)
     nh->nlmsg_len = NLMSG_LENGTH(sizeof(*id));
     nh->nlmsg_type = XFRM_MSG_DELSA;
     id = NLMSG_DATA(nh);
-    addr4(dst, &id->daddr);
+    id->family = (guint16)addr(dst, &id->daddr);
     id->spi = htonl(spi);
-    id->family = AF_INET;
     id->proto = IPPROTO_ESP;
     nl_talk(nh, NULL);
 }
@@ -202,10 +221,9 @@ static void tmpl(struct xfrm_user_tmpl *t, const char *src, const char *dst,
                  guint8 mode, guint32 reqid)
 {
     memset(t, 0, sizeof(*t));
-    addr4(dst, &t->id.daddr);
+    addr(dst, &t->id.daddr);
     t->id.proto = IPPROTO_ESP;
-    t->family = AF_INET;
-    addr4(src, &t->saddr);
+    t->family = (guint16)addr(src, &t->saddr);
     t->reqid = reqid;
     t->mode = mode;
     t->aalgos = ~0u;
@@ -298,7 +316,21 @@ gboolean ims_xfrm_install(ImsSaSet *set, GError **error)
     SaDef d[4];
     static const guint8 protos[2] = { IPPROTO_UDP, IPPROTO_TCP };
     int nsa = 0, npol = 0;
+    int fam = ims_addr_family(set->ue);
 
+    if (!fam || ims_addr_family(set->pcscf) != fam) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                    "xfrm: %s and the P-CSCF %s are not addresses of one family",
+                    set->ue ? set->ue : "", set->pcscf ? set->pcscf : "");
+        return FALSE;
+    }
+    if (set->tunnel_reqid && (!ims_addr_family(set->tunnel_local) ||
+                              ims_addr_family(set->tunnel_remote) !=
+                                  ims_addr_family(set->tunnel_local))) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
+                    "xfrm: bad tunnel addresses");
+        return FALSE;
+    }
     sa_defs(set, d);
     for (; nsa < 4; nsa++) {
         const SaDef *x = &d[nsa];

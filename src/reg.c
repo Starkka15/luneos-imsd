@@ -85,6 +85,7 @@ struct _ImsReg {
 
     GCallback stop_done;
     gpointer stop_data;
+    ImsEnv *next_env;                 /* to register over once de-registered */
 
     gboolean voice;                   /* advertise MMTel: calls come here */
     gboolean sms;                     /* advertise SMS over IP (TS 24.341) */
@@ -226,6 +227,8 @@ static void fail(ImsReg *reg, gboolean rejection, const char *why)
     reg->backoff = MIN(reg->backoff * 2, BACKOFF_MAX_S);
 }
 
+static void start_next(ImsReg *reg);
+
 static gboolean response_timeout(gpointer data)
 {
     ImsReg *reg = data;
@@ -243,6 +246,8 @@ static gboolean response_timeout(gpointer data)
         set_state(reg, IMS_REG_IDLE);
         if (cb)
             ((void (*)(gpointer))cb)(reg->stop_data);
+        else
+            start_next(reg);
         return G_SOURCE_REMOVE;
     }
     fail(reg, FALSE, "no response from the P-CSCF");
@@ -268,18 +273,19 @@ static char *build_register(ImsReg *reg, const char *transport,
     GString *m = g_string_new(NULL);
     g_autofree char *branch = ims_random_token(8);
     g_autofree char *sec = security_client(reg);
+    g_autofree char *host = ims_sip_host(reg->env->vip);
 
     reg->cseq++;
     g_string_append_printf(m, "REGISTER sip:%s SIP/2.0\r\n", reg->domain);
     g_string_append_printf(m, "Via: SIP/2.0/%s %s:%u;branch=z9hG4bK%s;rport\r\n",
-                           transport, reg->env->vip, reg->port_us, branch);
+                           transport, host, reg->port_us, branch);
     g_string_append(m, "Max-Forwards: 70\r\n");
     g_string_append_printf(m, "From: <%s>;tag=%s\r\n", reg->impu, reg->from_tag);
     g_string_append_printf(m, "To: <%s>\r\n", reg->impu);
     g_string_append_printf(m, "Call-ID: %s\r\n", reg->call_id);
     g_string_append_printf(m, "CSeq: %u REGISTER\r\n", reg->cseq);
     g_string_append_printf(m, "Contact: <sip:%s@%s:%u>;expires=%u",
-                           reg->sim->imsi, reg->env->vip, reg->port_us, expires);
+                           reg->sim->imsi, host, reg->port_us, expires);
     if (reg->instance)
         g_string_append_printf(m, ";+sip.instance=\"<%s>\"", reg->instance);
     /* MMTel only with voice on: without it the network keeps calls on the
@@ -576,12 +582,10 @@ static void handle_401(ImsReg *reg, osip_message_t *msg)
 static guint contact_expires(ImsReg *reg, osip_message_t *msg)
 {
     osip_contact_t *c = NULL;
-    g_autofree char *mine = g_strdup_printf("%s", reg->env->vip);
-
     for (int i = 0; !osip_message_get_contact(msg, i, &c) && c; i++) {
         osip_generic_param_t *p = NULL;
 
-        if (!c->url || g_strcmp0(c->url->host, mine) ||
+        if (!c->url || !ims_sip_host_is(c->url->host, reg->env->vip) ||
             !c->url->port || strtoul(c->url->port, NULL, 10) != reg->port_us)
             continue;
         if (!osip_contact_param_get_byname(c, "expires", &p) && p && p->gvalue)
@@ -674,6 +678,8 @@ static void handle_response(ImsReg *reg, osip_message_t *msg)
         set_state(reg, IMS_REG_IDLE);
         if (cb)
             ((void (*)(gpointer))cb)(reg->stop_data);
+        else
+            start_next(reg);
         return;
     }
     if (code == 401 && step == STEP_INITIAL) {
@@ -797,6 +803,7 @@ void ims_reg_free(ImsReg *reg)
     ims_modem_watch_free(reg->modem_watch);
     teardown(reg);
     ims_env_free(reg->env);
+    ims_env_free(reg->next_env);
     g_object_unref(reg->bus);
     g_free(reg->modem);
     g_free(reg);
@@ -868,8 +875,48 @@ void ims_reg_start(ImsReg *reg, const ImsEnv *env)
     send_register(reg, STEP_INITIAL);
 }
 
+/* a bearer switch, the old binding de-registered: the new registration */
+static void start_next(ImsReg *reg)
+{
+    ImsEnv *next = reg->next_env;
+
+    if (!next)
+        return;
+    reg->next_env = NULL;
+    ims_reg_start(reg, next);
+    ims_env_free(next);
+}
+
+void ims_reg_switch(ImsReg *reg, const ImsEnv *env, gboolean old_reachable)
+{
+    if (reg->step == STEP_DEREGISTER && !reg->stop_done) {
+        /* switching already: register over the latest once done */
+        ims_env_free(reg->next_env);
+        reg->next_env = ims_env_copy(env);
+        return;
+    }
+    if (!old_reachable || reg->state != IMS_REG_REGISTERED || !reg->sa || !reg->tp ||
+        reg->stop_done) {
+        ims_reg_start(reg, env);
+        return;
+    }
+    /* TS 24.229 5.1.1.6: the binding over the old bearer goes first, so the
+     * S-CSCF does not keep a contact nobody answers on until it expires */
+    g_message("de-registering over the old bearer first");
+    reg->next_env = ims_env_copy(env);
+    clear_timer(&reg->timer);
+    send_register(reg, STEP_DEREGISTER);
+}
+
 void ims_reg_stop(ImsReg *reg, GCallback done, gpointer user_data)
 {
+    /* stopping during a switch: no new registration after the de-REGISTER */
+    g_clear_pointer(&reg->next_env, ims_env_free);
+    if (reg->step == STEP_DEREGISTER && reg->tp) {
+        reg->stop_done = done;
+        reg->stop_data = user_data;
+        return;
+    }
     if (reg->state == IMS_REG_REGISTERED && reg->sa && reg->tp) {
         reg->stop_done = done;
         reg->stop_data = user_data;
@@ -890,6 +937,7 @@ void ims_reg_abandon(ImsReg *reg)
     GCallback cb = reg->stop_done;
 
     /* the tunnel is gone: nothing can reach the P-CSCF, so no de-REGISTER */
+    g_clear_pointer(&reg->next_env, ims_env_free);
     clear_timer(&reg->timer);
     clear_timer(&reg->timeout);
     reg->step = STEP_NONE;
@@ -1033,9 +1081,9 @@ const char *ims_reg_conf_factory(ImsReg *reg)
 char *ims_reg_contact(ImsReg *reg)
 {
     GString *c = g_string_new(NULL);
+    g_autofree char *host = ims_sip_host(reg->env->vip);
 
-    g_string_append_printf(c, "<sip:%s@%s:%u>", reg->sim->imsi, reg->env->vip,
-                           reg->port_us);
+    g_string_append_printf(c, "<sip:%s@%s:%u>", reg->sim->imsi, host, reg->port_us);
     if (reg->instance)
         g_string_append_printf(c, ";+sip.instance=\"<%s>\"", reg->instance);
     g_string_append(c, ";+g.3gpp.icsi-ref=\"" MMTEL_ICSI "\";audio");
@@ -1056,10 +1104,12 @@ const char *ims_reg_public_uri(ImsReg *reg)
  * protected port; without one, that port alone (TS 24.229 5.1.2A.1.1) */
 char *ims_reg_route(ImsReg *reg)
 {
+    g_autofree char *host = NULL;
+
     if (reg->service_route)
         return g_strdup(reg->service_route);
-    return g_strdup_printf("<sip:%s:%u;transport=tcp;lr>", pcscf(reg),
-                           reg->chosen.port_s);
+    host = ims_sip_host(pcscf(reg));
+    return g_strdup_printf("<sip:%s:%u;transport=tcp;lr>", host, reg->chosen.port_s);
 }
 
 /* RFC 3329 2.3.1: every request after the registration repeats the

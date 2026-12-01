@@ -396,9 +396,14 @@ static void state_changed(ImsReg *reg, ImsRegState state, gpointer data)
 static void choose_bearer(Imsd *d)
 {
     const ImsEnv *want = ims_bearer_choose(d->env, d->lte, d->prefer_lte);
+    gboolean old_up;
 
     if (d->stopping || ims_env_equal(want, d->current))
         return;
+    /* the bearer registered over is still up (a preference, not a loss):
+     * its binding can be de-registered before the switch */
+    old_up = d->current && (ims_env_equal(d->current, d->env) ||
+                            ims_env_equal(d->current, d->lte));
     ims_env_free(d->current);
     d->current = want ? ims_env_copy(want) : NULL;
     if (!want) {
@@ -409,7 +414,7 @@ static void choose_bearer(Imsd *d)
     g_message("registering over %s: address %s, %d P-CSCF(s)",
               want->bearer == IMS_BEARER_LTE ? "the LTE IMS PDN" : "the ePDG",
               want->vip, want->n_pcscf);
-    ims_reg_start(d->reg, d->current);
+    ims_reg_switch(d->reg, d->current, old_up);
 }
 
 static void pdn_changed(ImsPdn *pdn, const ImsEnv *env, gpointer data)
@@ -538,7 +543,8 @@ int main(int argc, char **argv)
         { "ims-apn", 0, 0, G_OPTION_ARG_STRING, &apn,
           "APN of an IMS context imsd adds when the modem has none (default ims)", "APN" },
         { "pcscf", 0, 0, G_OPTION_ARG_STRING_ARRAY, &pcscf,
-          "P-CSCF on the LTE IMS PDN when oFono gives none (repeatable)", "IPv4" },
+          "P-CSCF on the LTE IMS PDN when oFono and DHCPv6 give none (repeatable)",
+          "ADDRESS" },
         { "prefer-lte", 0, 0, G_OPTION_ARG_NONE, &d.prefer_lte,
           "with both, register over LTE rather than Wi-Fi", NULL },
         { NULL, 0, 0, 0, NULL, NULL, NULL }

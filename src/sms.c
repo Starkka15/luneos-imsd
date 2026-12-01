@@ -116,10 +116,11 @@ static char *build_message(ImsSms *sms, const char *ruri, const char *call_id,
     gsize blen = 0;
     const guint8 *b = g_bytes_get_data(body, &blen);
     GString *m = g_string_new(NULL);
+    g_autofree char *host = ims_sip_host(ims_reg_vip(reg));
 
     g_string_append_printf(m, "MESSAGE %s SIP/2.0\r\n", ruri);
     g_string_append_printf(m, "Via: SIP/2.0/TCP %s:%u;branch=z9hG4bK%s;rport\r\n",
-                           ims_reg_vip(reg), ims_reg_port_us(reg), branch);
+                           host, ims_reg_port_us(reg), branch);
     g_string_append(m, "Max-Forwards: 70\r\n");
     if (route)
         g_string_append_printf(m, "Route: %s\r\n", route);

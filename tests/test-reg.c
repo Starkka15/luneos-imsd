@@ -141,9 +141,15 @@ gboolean ims_transport_reply(ImsTransport *tp, ImsTpKind kind, const char *peer,
     return TRUE;
 }
 
+static char *xfrm_ue, *xfrm_pcscf;     /* of the last SAs installed */
+
 gboolean ims_xfrm_install(ImsSaSet *set, GError **error)
 {
-    (void)set; (void)error;
+    (void)error;
+    g_free(xfrm_ue);
+    g_free(xfrm_pcscf);
+    xfrm_ue = g_strdup(set->ue);
+    xfrm_pcscf = g_strdup(set->pcscf);
     return TRUE;
 }
 
@@ -396,6 +402,249 @@ static void test_usable_while_registered(void)
     teardown_reg(reg);
 }
 
+/* over an IPv6-only LTE IMS PDN: hosts in brackets, our contact's expiry
+ * found in the 200 OK whichever way the P-CSCF writes the address */
+static void test_register_ipv6(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = g_new0(ImsEnv, 1);
+    g_autofree char *via = NULL, *contact = NULL, *ok = NULL;
+    g_autofree char *route = NULL, *rc = NULL;
+    guint8 nonce[32];
+    g_autofree char *b64 = NULL, *chal = NULL;
+    const char *port;
+
+    env->bearer = IMS_BEARER_LTE;
+    env->vip = g_strdup("2001:db8:1:2::3");
+    env->pcscf[0] = g_strdup("2001:db8::66");
+    env->n_pcscf = 1;
+    env->iface = g_strdup("rmnet1");
+    env->prefix = 64;
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, env);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+    via = sent_header("Via");
+    contact = sent_header("Contact");
+    g_assert_nonnull(via);
+    g_assert_nonnull(contact);
+    g_assert_true(g_str_has_prefix(via, "SIP/2.0/UDP [2001:db8:1:2::3]:"));
+    g_assert_nonnull(strstr(contact, "@[2001:db8:1:2::3]:"));
+    port = strstr(contact, "]:") + 2;
+
+    memset(nonce, 0x5a, sizeof(nonce));
+    b64 = g_base64_encode(nonce, sizeof(nonce));
+    chal = g_strdup_printf("WWW-Authenticate: Digest realm=\"ims.example.org\", "
+                           "nonce=\"%s\", algorithm=AKAv1-MD5, qop=\"auth\"\r\n"
+                           "Security-Server: ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;"
+                           "spi-c=1111;spi-s=2222;port-c=5062;port-s=5064;q=0.1\r\n", b64);
+    answer(401, "Unauthorized", chal);
+    g_assert_cmpstr(xfrm_ue, ==, "2001:db8:1:2::3");
+    g_assert_cmpstr(xfrm_pcscf, ==, "2001:db8::66");
+    /* the expiry only on our contact, its address spelt out in full */
+    ok = g_strdup_printf("Contact: <sip:001010123456789@[2001:db8:1:2:0:0:0:3]:%.*s>;"
+                         "expires=600\r\n", (int)strspn(port, "0123456789"), port);
+    answer(200, "OK", ok);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+    route = ims_reg_route(reg);
+    g_assert_cmpstr(route, ==, "<sip:[2001:db8::66]:5064;transport=tcp;lr>");
+    rc = ims_reg_contact(reg);
+    g_assert_true(g_str_has_prefix(rc, "<sip:"));
+    g_assert_nonnull(strstr(rc, "@[2001:db8:1:2::3]:"));
+
+    g_clear_pointer(&xfrm_ue, g_free);
+    g_clear_pointer(&xfrm_pcscf, g_free);
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
+static ImsEnv *lte6(void)
+{
+    ImsEnv *env = g_new0(ImsEnv, 1);
+
+    env->bearer = IMS_BEARER_LTE;
+    env->vip = g_strdup("2001:db8:1:2::3");
+    env->pcscf[0] = g_strdup("2001:db8::66");
+    env->n_pcscf = 1;
+    env->iface = g_strdup("rmnet1");
+    env->prefix = 64;
+    return env;
+}
+
+static gboolean sent_is_deregister(void)
+{
+    g_autofree char *contact = sent_header("Contact");
+
+    return g_str_has_prefix(last_sent->str, "REGISTER ") && contact &&
+           strstr(contact, ";expires=0");
+}
+
+static void stop_cb(gpointer data)
+{
+    (*(int *)data)++;
+}
+
+/* registered over the ePDG, LTE preferred: the ePDG binding is
+ * de-registered over the ePDG first, then LTE registers */
+static void test_switch_deregisters(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *epdg = tunnel(), *lte = lte6();
+    g_autofree char *via = NULL, *via2 = NULL;
+    guint before;
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, epdg);
+    register_fully();
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+    before = sends;
+    ims_reg_switch(reg, lte, TRUE);
+    g_assert_cmpuint(sends, ==, before + 1);
+    g_assert_true(sent_is_deregister());
+    via = sent_header("Via");
+    g_assert_nonnull(strstr(via, " 10.0.0.2:"));
+    /* nothing new until the network has answered */
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+    answer(200, "OK", NULL);
+    g_assert_cmpuint(sends, ==, before + 2);
+    g_assert_false(sent_is_deregister());
+    via2 = sent_header("Via");
+    g_assert_nonnull(strstr(via2, " [2001:db8:1:2::3]:"));
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+    g_assert_cmpint(ims_reg_bearer(reg), ==, IMS_BEARER_LTE);
+
+    ims_env_free(epdg);
+    ims_env_free(lte);
+    teardown_reg(reg);
+}
+
+/* the old bearer is gone: nothing can carry a de-REGISTER */
+static void test_switch_old_gone(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *epdg = tunnel(), *lte = lte6();
+    guint before;
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, epdg);
+    register_fully();
+    before = sends;
+    ims_reg_switch(reg, lte, FALSE);
+    g_assert_cmpuint(sends, ==, before + 1);
+    g_assert_false(sent_is_deregister());
+    g_assert_cmpint(ims_reg_bearer(reg), ==, IMS_BEARER_LTE);
+
+    ims_env_free(epdg);
+    ims_env_free(lte);
+    teardown_reg(reg);
+}
+
+/* not registered yet: no binding to remove */
+static void test_switch_unregistered(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *epdg = tunnel(), *lte = lte6();
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, epdg);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+    ims_reg_switch(reg, lte, TRUE);
+    g_assert_false(sent_is_deregister());
+    g_assert_cmpint(ims_reg_bearer(reg), ==, IMS_BEARER_LTE);
+
+    ims_env_free(epdg);
+    ims_env_free(lte);
+    teardown_reg(reg);
+}
+
+/* a second switch while de-registering: the latest bearer wins, and the
+ * de-REGISTER is not sent twice */
+static void test_switch_twice(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *epdg = tunnel(), *lte = lte6(), *lte2 = lte6();
+    g_autofree char *via = NULL;
+    guint before;
+
+    g_free(lte2->vip);
+    lte2->vip = g_strdup("2001:db8:1:9::3");
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, epdg);
+    register_fully();
+    before = sends;
+    ims_reg_switch(reg, lte, TRUE);
+    ims_reg_switch(reg, lte2, TRUE);
+    g_assert_cmpuint(sends, ==, before + 1);
+    answer(200, "OK", NULL);
+    via = sent_header("Via");
+    g_assert_nonnull(strstr(via, " [2001:db8:1:9::3]:"));
+
+    ims_env_free(epdg);
+    ims_env_free(lte);
+    ims_env_free(lte2);
+    teardown_reg(reg);
+}
+
+/* imsd stops while de-registering for a switch: the stop's callback,
+ * and no registration over the new bearer */
+static void test_switch_then_stop(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *epdg = tunnel(), *lte = lte6();
+    int stopped = 0;
+    guint before;
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, epdg);
+    register_fully();
+    before = sends;
+    ims_reg_switch(reg, lte, TRUE);
+    ims_reg_stop(reg, G_CALLBACK(stop_cb), &stopped);
+    g_assert_cmpuint(sends, ==, before + 1);
+    answer(200, "OK", NULL);
+    g_assert_cmpint(stopped, ==, 1);
+    g_assert_cmpuint(sends, ==, before + 1);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_IDLE);
+
+    ims_env_free(epdg);
+    ims_env_free(lte);
+    teardown_reg(reg);
+}
+
+/* no answer to the de-REGISTER: LTE registers all the same */
+static void test_switch_no_answer(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *epdg = tunnel(), *lte = lte6();
+    gboolean done = FALSE;
+    guint before, id;
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, epdg);
+    register_fully();
+    before = sends;
+    ims_reg_switch(reg, lte, TRUE);
+    /* the de-REGISTER waits 4 s */
+    id = g_timeout_add(6000, quit_cb, &done);
+    while (!done && sends < before + 2)
+        g_main_context_iteration(NULL, TRUE);
+    if (!done)
+        g_source_remove(id);
+    g_assert_cmpuint(sends, ==, before + 2);
+    g_assert_false(sent_is_deregister());
+    g_assert_cmpint(ims_reg_bearer(reg), ==, IMS_BEARER_LTE);
+
+    ims_env_free(epdg);
+    ims_env_free(lte);
+    teardown_reg(reg);
+}
+
 /* rejected: the retry comes at once, the rejections still count, and
  * after the second the registration waits for a new tunnel */
 static void test_usable_after_rejections(void)
@@ -464,6 +713,13 @@ int main(int argc, char **argv)
     g_test_add_func("/reg/usable-while-registered", test_usable_while_registered);
     g_test_add_func("/reg/usable-after-rejections", test_usable_after_rejections);
     g_test_add_func("/reg/usable-after-stop", test_usable_after_stop);
+    g_test_add_func("/reg/register-ipv6", test_register_ipv6);
+    g_test_add_func("/reg/switch-deregisters", test_switch_deregisters);
+    g_test_add_func("/reg/switch-old-gone", test_switch_old_gone);
+    g_test_add_func("/reg/switch-unregistered", test_switch_unregistered);
+    g_test_add_func("/reg/switch-twice", test_switch_twice);
+    g_test_add_func("/reg/switch-then-stop", test_switch_then_stop);
+    g_test_add_func("/reg/switch-no-answer", test_switch_no_answer);
     rc = g_test_run();
     g_free(watch_modem);
     g_string_free(logged, TRUE);

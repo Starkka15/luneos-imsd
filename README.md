@@ -24,9 +24,11 @@ IMS PDN through oFono, and does the IMS side on the host:
 - SMS over IP (TS 24.341): sending with the service centre's
   RP-ACK, receiving with our RP-ACK, and status reports
 - the LTE IMS PDN (`--lte`): the modem's "ims" context activated through
-  oFono, its interface set up by imsd, the P-CSCF from `--pcscf`;
-  registration over the ePDG or LTE (`--prefer-lte`), registering anew
-  when the one in use goes
+  oFono, IPv4 or IPv6 (Odido's is IPv6 only), its interface set up by
+  imsd (an address the RIL put there is left alone); the P-CSCF from the
+  context's settings, else on IPv6 from DHCPv6 (an Information-Request,
+  RFC 3319), else from `--pcscf`; registration over the ePDG or LTE
+  (`--prefer-lte`), registering anew when the one in use goes or changes
 
 The registration is published on the system bus:
 
@@ -56,10 +58,11 @@ On Vodafone NL over Wi-Fi (Galaxy A3 2015), registration, calls in and
 out, hold and resume, SMS over IP both ways with delivery reports, and the
 fall back to circuit-switched SMS have been tried. Conference calls merge
 on the network; their oFono side is unit-tested only so far. The LTE IMS
-PDN is unit-tested but not yet tried on a network. Over LTE, imsd needs an IPv4 address on the IMS
-PDN (its SIP, IPsec and media are IPv4 only), and a P-CSCF from
-`--pcscf`: oFono keeps the P-CSCFs the modem reports but does not publish
-them. Calls do not survive a switch between Wi-Fi and LTE yet.
+PDN is unit-tested but not yet tried on a network; on Odido, DHCPv6
+answers with the P-CSCFs and they take SIP over the PDN (tried by hand).
+oFono keeps the P-CSCFs the modem reports but does not publish them,
+hence DHCPv6 and `--pcscf`. Calls do not survive a switch between Wi-Fi
+and LTE yet.
 
 Built with the oFono extension, imsd does voice and SMS unless started
 with `--no-voice` or `--no-sms` (`--voice` and `--sms` are still taken).

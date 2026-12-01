@@ -3,10 +3,11 @@
  *
  * oFono hands over the IMS context's settings and leaves the interface
  * alone, and connman only sets up internet contexts. So imsd does it:
- * the link up, the PDN's address on it, and a routing table of its own
- * for traffic from that address (a rule from the address, a default
- * route in the table out of the interface), so IMS goes over the PDN
- * whatever the main default route is.
+ * the link up, the PDN's address on it (unless the RIL has put it there
+ * already), and a routing table of its own for traffic from that address
+ * (a rule from the address, a default route in the table out of the
+ * interface), so IMS goes over the PDN whatever the main default route
+ * is. IPv4 or IPv6, by the PDN's address.
  *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
@@ -65,11 +66,19 @@ static gboolean attr_u32(Msg *m, guint16 type, guint32 v)
     return attr(m, type, &v, sizeof(v));
 }
 
-static gboolean attr_ip4(Msg *m, guint16 type, const char *addr)
+/* an address of family family as an attribute */
+static gboolean attr_ip(Msg *m, guint16 type, int family, const char *addr)
 {
-    struct in_addr a;
+    struct in6_addr a;
 
-    return addr && inet_pton(AF_INET, addr, &a) == 1 && attr(m, type, &a, sizeof(a));
+    if (ims_addr_family(addr) != family || inet_pton(family, addr, &a) != 1)
+        return FALSE;
+    return attr(m, type, &a, family == AF_INET ? sizeof(struct in_addr) : sizeof(a));
+}
+
+static guint host_len(int family)
+{
+    return family == AF_INET6 ? 128 : 32;
 }
 
 gsize ims_rtnl_link_up(guint8 *buf, gsize size, int ifindex)
@@ -84,14 +93,19 @@ gsize ims_rtnl_link_up(guint8 *buf, gsize size, int ifindex)
 gsize ims_rtnl_addr(guint8 *buf, gsize size, gboolean add, int ifindex, const char *addr,
                     guint prefix)
 {
-    struct ifaddrmsg h = { .ifa_family = AF_INET, .ifa_prefixlen = (guint8)prefix,
+    int fam = ims_addr_family(addr);
+    struct ifaddrmsg h = { .ifa_family = (guint8)fam, .ifa_prefixlen = (guint8)prefix,
                            .ifa_scope = RT_SCOPE_UNIVERSE, .ifa_index = (guint32)ifindex };
     Msg m;
 
-    if (prefix > 32 ||
+    /* IPv6: no duplicate address detection on a point-to-point PDN */
+    if (fam == AF_INET6)
+        h.ifa_flags = IFA_F_NODAD;
+    /* EXCL: an address already there is the RIL's, and stays */
+    if (!fam || prefix > host_len(fam) ||
         !start(&m, buf, size, add ? RTM_NEWADDR : RTM_DELADDR,
-               add ? NLM_F_CREATE | NLM_F_REPLACE : 0, &h, sizeof(h)) ||
-        !attr_ip4(&m, IFA_LOCAL, addr) || !attr_ip4(&m, IFA_ADDRESS, addr))
+               add ? NLM_F_CREATE | NLM_F_EXCL : 0, &h, sizeof(h)) ||
+        !attr_ip(&m, IFA_LOCAL, fam, addr) || !attr_ip(&m, IFA_ADDRESS, fam, addr))
         return 0;
     return m.nh->nlmsg_len;
 }
@@ -99,12 +113,14 @@ gsize ims_rtnl_addr(guint8 *buf, gsize size, gboolean add, int ifindex, const ch
 gsize ims_rtnl_rule(guint8 *buf, gsize size, gboolean add, const char *from, guint32 table,
                     guint32 priority)
 {
-    struct fib_rule_hdr h = { .family = AF_INET, .src_len = 32, .action = FR_ACT_TO_TBL };
+    int fam = ims_addr_family(from);
+    struct fib_rule_hdr h = { .family = (guint8)fam, .src_len = (guint8)host_len(fam),
+                              .action = FR_ACT_TO_TBL };
     Msg m;
 
-    if (!start(&m, buf, size, add ? RTM_NEWRULE : RTM_DELRULE,
-               add ? NLM_F_CREATE | NLM_F_EXCL : 0, &h, sizeof(h)) ||
-        !attr_ip4(&m, FRA_SRC, from) || !attr_u32(&m, FRA_TABLE, table) ||
+    if (!fam || !start(&m, buf, size, add ? RTM_NEWRULE : RTM_DELRULE,
+                       add ? NLM_F_CREATE | NLM_F_EXCL : 0, &h, sizeof(h)) ||
+        !attr_ip(&m, FRA_SRC, fam, from) || !attr_u32(&m, FRA_TABLE, table) ||
         !attr_u32(&m, FRA_PRIORITY, priority))
         return 0;
     return m.nh->nlmsg_len;
@@ -113,16 +129,19 @@ gsize ims_rtnl_rule(guint8 *buf, gsize size, gboolean add, const char *from, gui
 gsize ims_rtnl_default_route(guint8 *buf, gsize size, gboolean add, int ifindex,
                              const char *gateway, const char *src, guint32 table)
 {
-    struct rtmsg h = { .rtm_family = AF_INET, .rtm_table = RT_TABLE_UNSPEC,
+    int fam = ims_addr_family(src);
+    /* IPv6 routes have no scope of their own: universe, as ip(8) sets */
+    struct rtmsg h = { .rtm_family = (guint8)fam, .rtm_table = RT_TABLE_UNSPEC,
                        .rtm_protocol = RTPROT_STATIC, .rtm_type = RTN_UNICAST,
-                       .rtm_scope = gateway ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK };
+                       .rtm_scope = gateway || fam == AF_INET6 ? RT_SCOPE_UNIVERSE
+                                                               : RT_SCOPE_LINK };
     Msg m;
 
-    if (!start(&m, buf, size, add ? RTM_NEWROUTE : RTM_DELROUTE,
-               add ? NLM_F_CREATE | NLM_F_REPLACE : 0, &h, sizeof(h)) ||
+    if (!fam || !start(&m, buf, size, add ? RTM_NEWROUTE : RTM_DELROUTE,
+                       add ? NLM_F_CREATE | NLM_F_REPLACE : 0, &h, sizeof(h)) ||
         !attr_u32(&m, RTA_TABLE, table) || !attr_u32(&m, RTA_OIF, (guint32)ifindex) ||
-        !attr_ip4(&m, RTA_PREFSRC, src) ||
-        (gateway && !attr_ip4(&m, RTA_GATEWAY, gateway)))
+        !attr_ip(&m, RTA_PREFSRC, fam, src) ||
+        (gateway && !attr_ip(&m, RTA_GATEWAY, fam, gateway)))
         return 0;
     return m.nh->nlmsg_len;
 }
@@ -160,10 +179,17 @@ static gboolean talk(const guint8 *msg, gsize len, int ok_errno, GError **error)
     return TRUE;
 }
 
+static gboolean talk_invalid(const char *addr, GError **error)
+{
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "bad address %s",
+                addr ? addr : "");
+    return FALSE;
+}
+
 #define IMS_RT_TABLE 1771               /* imsd's own; any unused number */
 #define IMS_RULE_PRIORITY 1771
 
-gboolean ims_netcfg_up(const ImsEnv *env, GError **error)
+gboolean ims_netcfg_up(ImsEnv *env, GError **error)
 {
     guint8 buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO)));
     int idx = env->iface ? (int)if_nametoindex(env->iface) : 0;
@@ -178,8 +204,22 @@ gboolean ims_netcfg_up(const ImsEnv *env, GError **error)
     if (!talk(buf, n, 0, error))
         return FALSE;
     n = ims_rtnl_addr(buf, sizeof(buf), TRUE, idx, env->vip, env->prefix);
-    if (!n || !talk(buf, n, 0, error))
-        return FALSE;
+    if (!n)
+        return talk_invalid(env->vip, error);
+    /* talk() takes EEXIST as done: there is no telling it apart then */
+    {
+        GError *e = NULL;
+
+        if (!talk(buf, n, 0, &e)) {
+            if (!g_error_matches(e, G_IO_ERROR, G_IO_ERROR_EXISTS)) {
+                g_propagate_error(error, e);
+                return FALSE;
+            }
+            g_error_free(e);        /* the RIL's, left alone */
+        } else {
+            env->addr_added = TRUE;
+        }
+    }
     n = ims_rtnl_default_route(buf, sizeof(buf), TRUE, idx, env->gateway, env->vip,
                                IMS_RT_TABLE);
     if (!n || !talk(buf, n, 0, error))
@@ -204,6 +244,8 @@ void ims_netcfg_down(const ImsEnv *env)
                                IMS_RT_TABLE);
     if (n)
         talk(buf, n, ESRCH, NULL);
+    if (!env->addr_added)
+        return;
     n = ims_rtnl_addr(buf, sizeof(buf), FALSE, idx, env->vip, env->prefix);
     if (n)
         talk(buf, n, EADDRNOTAVAIL, NULL);

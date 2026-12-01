@@ -1,5 +1,6 @@
 /*
- * SIP transport on the tunnel's inner address
+ * SIP transport on our IMS address: the tunnel's inner one (IPv4) or the
+ * LTE IMS PDN's (IPv4 or IPv6)
  *
  * UDP sockets on the protected client and server ports, a TCP client from
  * the client port (to the P-CSCF's server port), and a TCP listener on the
@@ -125,18 +126,19 @@ static gboolean udp_in(int fd, GIOCondition cond, gpointer data)
 {
     ImsTransport *tp = data;
     char buf[65536];
-    struct sockaddr_in from = { 0 };
+    struct sockaddr_storage from;
     socklen_t fl = sizeof(from);
     ssize_t n;
-    char peer[INET_ADDRSTRLEN];
+    g_autofree char *peer = NULL;
+    guint16 pport;
 
     (void)cond;
+    memset(&from, 0, sizeof(from));
     n = recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &fl);
-    if (n <= 0)
+    if (n <= 0 || !(peer = ims_addr_from_sockaddr(&from, &pport)))
         return G_SOURCE_CONTINUE;
     buf[n] = '\0';
-    inet_ntop(AF_INET, &from.sin_addr, peer, sizeof(peer));
-    tp->recv(tp, buf, (gsize)n, IMS_TP_UDP, peer, ntohs(from.sin_port),
+    tp->recv(tp, buf, (gsize)n, IMS_TP_UDP, peer, pport,
              fd == tp->udp_c ? tp->port_c : tp->port_s, tp->user_data);
     return G_SOURCE_CONTINUE;
 }
@@ -144,34 +146,43 @@ static gboolean udp_in(int fd, GIOCondition cond, gpointer data)
 static gboolean listen_in(int fd, GIOCondition cond, gpointer data)
 {
     ImsTransport *tp = data;
-    struct sockaddr_in from = { 0 };
+    struct sockaddr_storage from;
     socklen_t fl = sizeof(from);
     int c;
-    char peer[INET_ADDRSTRLEN];
+    g_autofree char *peer = NULL;
+    guint16 pport;
 
     (void)cond;
+    memset(&from, 0, sizeof(from));
     c = accept4(fd, (struct sockaddr *)&from, &fl, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (c < 0)
         return G_SOURCE_CONTINUE;
-    inet_ntop(AF_INET, &from.sin_addr, peer, sizeof(peer));
-    stream_add(tp, c, peer, ntohs(from.sin_port), tp->port_s, FALSE);
+    if (!(peer = ims_addr_from_sockaddr(&from, &pport))) {
+        close(c);
+        return G_SOURCE_CONTINUE;
+    }
+    stream_add(tp, c, peer, pport, tp->port_s, FALSE);
     return G_SOURCE_CONTINUE;
 }
 
 static int bound_socket(const char *addr, guint16 port, int type, GError **error)
 {
-    int fd = socket(AF_INET, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(port) };
+    struct sockaddr_storage sa;
+    socklen_t sl;
+    int fd = -1;
     int one = 1;
 
-    if (fd < 0)
-        goto err;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (inet_pton(AF_INET, addr, &sa.sin_addr) != 1) {
+    if (!ims_addr_to_sockaddr(addr, port, &sa, &sl)) {
         errno = EINVAL;
         goto err;
     }
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0)
+    fd = socket(sa.ss_family, type | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        goto err;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (sa.ss_family == AF_INET6)
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+    if (bind(fd, (struct sockaddr *)&sa, sl) < 0)
         goto err;
     return fd;
 err:
@@ -243,15 +254,12 @@ guint16 ims_transport_port_s(ImsTransport *tp)
     return tp->port_s;
 }
 
-static gboolean dst_addr(const char *dst, guint16 port, struct sockaddr_in *sa,
-                         GError **error)
+static gboolean dst_addr(const char *dst, guint16 port, struct sockaddr_storage *sa,
+                         socklen_t *sl, GError **error)
 {
-    memset(sa, 0, sizeof(*sa));
-    sa->sin_family = AF_INET;
-    sa->sin_port = htons(port);
-    if (inet_pton(AF_INET, dst, &sa->sin_addr) != 1) {
+    if (!ims_addr_to_sockaddr(dst, port, sa, sl)) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                    "bad address %s", dst);
+                    "bad address %s", dst ? dst : "");
         return FALSE;
     }
     return TRUE;
@@ -261,12 +269,13 @@ gboolean ims_transport_send_udp(ImsTransport *tp, gboolean from_server,
                                 const char *dst, guint16 dport,
                                 const char *data, gsize len, GError **error)
 {
-    struct sockaddr_in sa;
+    struct sockaddr_storage sa;
+    socklen_t sl;
 
-    if (!dst_addr(dst, dport, &sa, error))
+    if (!dst_addr(dst, dport, &sa, &sl, error))
         return FALSE;
     if (sendto(from_server ? tp->udp_s : tp->udp_c, data, len, 0,
-               (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+               (struct sockaddr *)&sa, sl) < 0) {
         g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
                     "sendto %s:%u: %s", dst, dport, g_strerror(errno));
         return FALSE;
@@ -300,12 +309,13 @@ gboolean ims_transport_send_tcp(ImsTransport *tp, const char *dst,
                                 GError **error)
 {
     Stream *s = NULL;
-    struct sockaddr_in sa;
+    struct sockaddr_storage sa;
+    socklen_t sl;
 
     for (GList *l = tp->streams; l; l = l->next) {
         Stream *x = l->data;
 
-        if (x->outgoing && x->peer_port == dport && !g_strcmp0(x->peer, dst)) {
+        if (x->outgoing && x->peer_port == dport && ims_sip_host_is(x->peer, dst)) {
             s = x;
             break;
         }
@@ -316,7 +326,7 @@ gboolean ims_transport_send_tcp(ImsTransport *tp, const char *dst,
 
         if (fd < 0)
             return FALSE;
-        if (!dst_addr(dst, dport, &sa, error)) {
+        if (!dst_addr(dst, dport, &sa, &sl, error)) {
             close(fd);
             return FALSE;
         }
@@ -328,7 +338,7 @@ gboolean ims_transport_send_tcp(ImsTransport *tp, const char *dst,
 
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         }
-        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        if (connect(fd, (struct sockaddr *)&sa, sl) < 0) {
             g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
                         "connect %s:%u: %s", dst, dport, g_strerror(errno));
             close(fd);
@@ -359,7 +369,7 @@ gboolean ims_transport_reply(ImsTransport *tp, ImsTpKind kind,
         Stream *x = l->data;
 
         if (x->peer_port == peer_port && x->local_port == local_port &&
-            !g_strcmp0(x->peer, peer)) {
+            ims_sip_host_is(x->peer, peer)) {
             if (write_all(x->fd, data, len))
                 return TRUE;
             break;

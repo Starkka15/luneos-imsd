@@ -28,11 +28,14 @@ void ims_sdp_media_clear(ImsSdpMedia *m)
     memset(m, 0, sizeof(*m));
 }
 
+/* our address: IPv4, or IPv6 on an IPv6-only IMS PDN (RFC 4566 5.2, 5.7) */
 static void sdp_head(GString *s, const char *vip, guint64 id, guint ver)
 {
-    g_string_append_printf(s, "v=0\r\no=- %" G_GUINT64_FORMAT " %u IN IP4 %s\r\n"
-                              "s=-\r\nc=IN IP4 %s\r\nt=0 0\r\n",
-                           id, ver, vip, vip);
+    const char *type = ims_addr_family(vip) == AF_INET6 ? "IP6" : "IP4";
+
+    g_string_append_printf(s, "v=0\r\no=- %" G_GUINT64_FORMAT " %u IN %s %s\r\n"
+                              "s=-\r\nc=IN %s %s\r\nt=0 0\r\n",
+                           id, ver, type, vip, type, vip);
 }
 
 char *ims_sdp_offer(const char *vip, guint16 port, guint64 id, guint ver)
@@ -203,10 +206,13 @@ gboolean ims_sdp_parse(const char *sdp, ImsSdpMedia *out, GError **error)
             continue;
         }
         if (line[0] == 'c') {
-            /* c=IN IP4 <addr> */
+            /* c=IN IP4 <addr>, c=IN IP6 <addr>: the type the address is */
             g_auto(GStrv) f = g_strsplit(line + 2, " ", -1);
+            int fam = g_strv_length(f) >= 3 && !g_strcmp0(f[0], "IN") ?
+                      ims_addr_family(f[2]) : 0;
 
-            if (g_strv_length(f) >= 3 && !g_strcmp0(f[1], "IP4")) {
+            if ((fam == AF_INET && !g_strcmp0(f[1], "IP4")) ||
+                (fam == AF_INET6 && !g_strcmp0(f[1], "IP6"))) {
                 if (in_audio) {
                     g_free(media_c);
                     media_c = g_strdup(f[2]);

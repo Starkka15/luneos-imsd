@@ -11,8 +11,15 @@
 #include <gio/gio.h>
 #include <stdint.h>
 #include <netinet/in.h>
+#include <sys/socket.h>
 
 #define IMSD_MAX_PCSCF 4
+
+/* socket addresses (addr.c) from and to text, IPv4 or IPv6 */
+gboolean ims_addr_to_sockaddr(const char *s, guint16 port, struct sockaddr_storage *ss,
+                              socklen_t *len);
+/* the address (an IPv4-mapped IPv6 one as IPv4), and its port if asked */
+char *ims_addr_from_sockaddr(const struct sockaddr_storage *ss, guint16 *port);
 
 /* What luneos-vowifi publishes in /run/luneos-vowifi/ims.env */
 /* what the registration runs over: the ePDG tunnel over Wi-Fi, or the
@@ -24,9 +31,9 @@ typedef enum {
 
 typedef struct {
     ImsBearer bearer;
-    char *vip;                      /* our IMS IPv4 address, bound by every
-                                     * socket: the tunnel's inner one, or
-                                     * the PDN's */
+    char *vip;                      /* our IMS address, bound by every
+                                     * socket: the tunnel's inner one
+                                     * (IPv4), or the PDN's (IPv4 or IPv6) */
     char *pcscf[IMSD_MAX_PCSCF];
     int n_pcscf;
     /* the ePDG tunnel */
@@ -37,6 +44,7 @@ typedef struct {
     char *iface;
     char *gateway;                  /* may be NULL */
     guint prefix;                   /* of vip */
+    gboolean addr_added;            /* by imsd, so to take off again */
 } ImsEnv;
 
 ImsEnv *ims_env_load(const char *path, GError **error);
@@ -44,18 +52,29 @@ void ims_env_free(ImsEnv *env);
 gboolean ims_env_equal(const ImsEnv *a, const ImsEnv *b);
 /* Parse the KEY=VALUE text itself (exposed for the tests) */
 ImsEnv *ims_env_parse(const char *text, GError **error);
-/* the LTE IMS PDN from oFono's ConnectionContext Settings (a{sv}): an IPv4
- * Interface and Address (Method static). The P-CSCFs are a ProxyCSCF list
- * if the settings carry one, else pcscf. */
-ImsEnv *ims_env_from_pdn(GVariant *settings, const char *const *pcscf, GError **error);
+/* the LTE IMS PDN from oFono's ConnectionContext Settings and IPv6.Settings
+ * (a{sv}, either may be NULL): an IPv4 Interface and Address (Method
+ * static) if there is one, else a global IPv6 Address. The P-CSCFs are
+ * those of the address's family from the settings' ProxyCSCF, else from
+ * pcscf. G_IO_ERROR_NOT_FOUND: an address but no P-CSCF for it. */
+ImsEnv *ims_env_from_pdn(GVariant *settings, GVariant *settings6, const char *const *pcscf,
+                         GError **error);
 ImsEnv *ims_env_copy(const ImsEnv *env);
 
-/* the LTE IMS PDN's interface: link up, address, a source rule and a
- * default route in imsd's own table; and undone */
-gboolean ims_netcfg_up(const ImsEnv *env, GError **error);
+/* addresses: AF_INET, AF_INET6 or 0 for neither */
+int ims_addr_family(const char *s);
+/* an address as a SIP URI or Via host: IPv6 in brackets (RFC 3261 25.1) */
+char *ims_sip_host(const char *addr);
+/* a URI's host (bracketed or not) is addr */
+gboolean ims_sip_host_is(const char *host, const char *addr);
+
+/* the LTE IMS PDN's interface: link up, address (unless it is there
+ * already), a source rule and a default route in imsd's own table; and
+ * undone */
+gboolean ims_netcfg_up(ImsEnv *env, GError **error);
 void ims_netcfg_down(const ImsEnv *env);
-/* the rtnetlink requests, exposed for the tests; 0 if they do not fit or
- * an address is not IPv4 */
+/* the rtnetlink requests, IPv4 or IPv6 by the addresses, exposed for the
+ * tests; 0 if they do not fit or the addresses are not of one family */
 gsize ims_rtnl_link_up(guint8 *buf, gsize size, int ifindex);
 gsize ims_rtnl_addr(guint8 *buf, gsize size, gboolean add, int ifindex, const char *addr,
                     guint prefix);
@@ -83,9 +102,35 @@ char *ims_pani(ImsBearer bearer, const ImsCell *cell);
  * (LocationAreaCode is the TAC there) */
 gboolean ims_cell_from_netreg(GVariant *props, ImsCell *cell);
 /* ConnectionManager.GetContexts' a(oa{sv}): the first context of Type
- * "ims", with whether it is active and its Settings (a{sv}, to unref) */
+ * "ims", with whether it is active and its Settings and IPv6.Settings
+ * (a{sv}, to unref) */
 gboolean ims_pdn_find(GVariant *contexts, char **path, gboolean *active,
-                      GVariant **settings);
+                      GVariant **settings, GVariant **settings6);
+
+/* DHCPv6 (RFC 8415) for the P-CSCF of an IPv6 IMS PDN (RFC 3319, TS 24.229
+ * 9.2.1): an Information-Request asking for options 21 and 22, and its
+ * Reply's P-CSCF addresses. The builder and parser are exposed for the
+ * tests. */
+gsize ims_dhcp6_info_request(guint8 *buf, gsize size, guint32 xid, const guint8 *duid,
+                             gsize duid_len, guint16 elapsed_cs);
+/* the addresses (NULL-terminated, to g_strfreev) of a Reply to xid; NULL
+ * if it is not one or carries no usable address. domains, if not NULL,
+ * gets option 21's names (to g_strfreev, or NULL; always NULL with no
+ * address). */
+char **ims_dhcp6_parse_reply(const guint8 *msg, gsize len, guint32 xid, char ***domains);
+typedef struct _ImsDhcp6 ImsDhcp6;
+/* addrs (the callback's, to g_strfreev) NULL: no answer in about a
+ * minute. The callback may free q. */
+typedef void (*ImsDhcp6Func)(ImsDhcp6 *q, char **addrs, gpointer user_data);
+/* NULL (with error) if no socket could be had; done runs once, unless
+ * the query is freed first */
+ImsDhcp6 *ims_dhcp6_query(const char *iface, ImsDhcp6Func done, gpointer user_data,
+                          GError **error);
+/* the same to a given server and ports, iface NULL for any: for the tests */
+ImsDhcp6 *ims_dhcp6_query_to(const char *iface, const char *server, guint16 server_port,
+                             guint16 client_port, ImsDhcp6Func done, gpointer user_data,
+                             GError **error);
+void ims_dhcp6_free(ImsDhcp6 *q);
 /* the environment to register in: either there is, the LTE PDN first if
  * prefer_lte, else the ePDG; NULL for none */
 const ImsEnv *ims_bearer_choose(const ImsEnv *epdg, const ImsEnv *lte, gboolean prefer_lte);
@@ -211,6 +256,11 @@ typedef struct {
     gboolean installed;
 } ImsSaSet;
 
+/* where the XFRM netlink messages go: the kernel, or (for the tests) a
+ * function that returns 0 or -errno; NULL puts the kernel back */
+struct nlmsghdr;
+typedef int (*ImsXfrmSender)(struct nlmsghdr *nh, GError **error);
+void ims_xfrm_set_sender(ImsXfrmSender send);
 gboolean ims_xfrm_install(ImsSaSet *set, GError **error);
 void ims_xfrm_remove(ImsSaSet *set);
 void ims_sa_set_free(ImsSaSet *set);
@@ -266,6 +316,9 @@ void ims_reg_free(ImsReg *reg);
 void ims_reg_start(ImsReg *reg, const ImsEnv *env);
 /* de-register (if registered) and drop the SAs; done() runs when finished */
 void ims_reg_stop(ImsReg *reg, GCallback done, gpointer user_data);
+/* register over env instead: when registered over a bearer that is still
+ * there (old_reachable), de-register over it first, then register anew */
+void ims_reg_switch(ImsReg *reg, const ImsEnv *env, gboolean old_reachable);
 /* the tunnel went away: drop the registration without a de-REGISTER */
 void ims_reg_abandon(ImsReg *reg);
 ImsRegState ims_reg_state(ImsReg *reg);
@@ -311,7 +364,7 @@ char *ims_reg_sec_agree_headers(ImsReg *reg);
 
 /* SDP for voice: AMR-WB/AMR, telephone-event */
 typedef struct {
-    char *addr;                      /* remote media address (IPv4) */
+    char *addr;                      /* remote media address */
     guint16 port;
     int pt;
     char *codec;                     /* "AMR-WB" or "AMR" */
