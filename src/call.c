@@ -464,10 +464,11 @@ static void end_call(Call *c, ImsCallEnd why)
     g_message("%s %u ended (%s)", conf ? "conference" : "call", id,
               why == IMS_CALL_END_LOCAL ? "local" :
               why == IMS_CALL_END_REMOTE ? "remote" : "error");
-    merge_call_gone(calls, c);
     if (conf)
         calls->conf = NULL;
     calls->calls = g_list_remove(calls->calls, c);
+    /* out of the list first: a failed merge's undo must not find it */
+    merge_call_gone(calls, c);
     call_free(c);                     /* fails a request still in flight */
     if (conf) {
         /* the parties were the conference */
@@ -707,9 +708,42 @@ struct _Merge {
     guint pending;                     /* REFERs not answered yet */
     gboolean failed;
     GArray *ids;                       /* the calls being merged */
+    guint held;                        /* the call the merge put on hold, 0: none */
+    guint focus;                       /* the focus the merge set up, 0: none */
     ImsCallsDoneFunc done;
     gpointer user_data;
 };
+
+static gboolean any_party(ImsCalls *calls)
+{
+    for (GList *l = calls->calls; l; l = l->next)
+        if (party(l->data))
+            return TRUE;
+    return FALSE;
+}
+
+/* a failed merge puts things back as they were: the focus it set up goes
+ * if nobody joined it, and the call it held is resumed if it is still
+ * ours and nothing else has the audio */
+static void merge_undo(ImsCalls *calls, Merge *m)
+{
+    Call *focus = m->focus ? find_id(calls, m->focus) : NULL;
+    Call *held = m->held ? find_id(calls, m->held) : NULL;
+    GError *e = NULL;
+
+    if (focus && focus == calls->conf && !any_party(calls)) {
+        g_message("conference: dropping the focus, call %u", focus->id);
+        ims_calls_hangup(calls, focus->id, IMS_CALL_HANGUP_TERMINATE, NULL);
+    }
+    if (!held || held->is_conf || party(held) || held->state != IMS_CALL_HELD)
+        return;
+    if (ims_calls_hold(calls, held->id, FALSE, NULL, NULL, &e)) {
+        g_message("conference: resuming call %u", held->id);
+    } else {
+        g_message("conference: call %u stays held: %s", held->id, e->message);
+        g_error_free(e);
+    }
+}
 
 static void merge_finish(ImsCalls *calls, gboolean ok)
 {
@@ -719,6 +753,8 @@ static void merge_finish(ImsCalls *calls, gboolean ok)
         return;
     calls->merge = NULL;
     g_message("conference: %s", ok ? "merged" : "merge failed");
+    if (!ok)
+        merge_undo(calls, m);
     if (m->done)
         m->done(calls, ok, m->user_data);
     g_array_free(m->ids, TRUE);
@@ -1522,6 +1558,8 @@ void ims_calls_free(ImsCalls *calls)
     if (calls->dtmf_timer)
         g_source_remove(calls->dtmf_timer);
     calls->conf = NULL;
+    if (calls->merge)
+        calls->merge->held = calls->merge->focus = 0;   /* nothing to put back */
     merge_finish(calls, FALSE);
     /* one by one: a request's failure can end another call */
     while (calls->calls) {
@@ -1955,12 +1993,16 @@ static void merge_go(ImsCalls *calls)
         if (c->state == IMS_CALL_ACTIVE) {
             if (!ims_calls_hold(calls, c->id, TRUE, merge_step, NULL, NULL))
                 merge_finish(calls, FALSE);
+            else
+                m->held = c->id;
             return;
         }
     }
     if (!conf) {
         if (!merge_focus(calls))
             merge_finish(calls, FALSE);
+        else if (calls->conf)
+            m->focus = calls->conf->id;
         return;                         /* conf_up() goes on */
     }
     if (conf->state == IMS_CALL_HELD) {

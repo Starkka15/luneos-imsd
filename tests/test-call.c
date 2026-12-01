@@ -1051,15 +1051,71 @@ static void test_conference_factory_refused(void)
     answer_last_reinvite("recvonly");
     invite = g_strdup(last_sent());
     g_assert_true(g_str_has_prefix(invite, "INVITE sip:mmtel@conf-factory."));
-    fail = invite_response(invite, 403, "Forbidden", NULL, NULL);
+    /* Vodafone NL answers its default factory name so */
+    fail = invite_response(invite, 502, "Bad DNS Request", NULL, NULL);
     feed(fail);
     g_assert_cmpint(done_ok, ==, 0);
+    /* the focus's INVITE is over: nothing to CANCEL */
+    g_assert_null(find_sent("CANCEL ", NULL));
+    /* call 2, active before the merge, is resumed; call 1 stays held */
+    g_assert_nonnull(strstr(last_sent(), "Call-ID: in2@far\r\n"));
+    g_assert_nonnull(strstr(last_sent(), "a=sendrecv\r\n"));
+    answer_last_reinvite("sendrecv");
     g_assert_cmpstr(state_of(calls, 1), ==, "held");
-    g_assert_cmpstr(state_of(calls, 2), ==, "held");
+    g_assert_cmpstr(state_of(calls, 2), ==, "active");
     g_assert_false(mpty_of(calls, 1));
     g_assert_null(strstr(events->str, "disc:"));
     /* and they can be merged again */
     g_assert_true(ims_calls_conference(calls, NULL, NULL, NULL));
+    teardown(calls);
+}
+
+/* freed mid-merge: nothing is resumed on the way out */
+static void test_conference_freed_mid_merge(void)
+{
+    ImsCalls *calls = setup();
+    guint before;
+
+    two_calls(calls);
+    g_assert_true(ims_calls_conference(calls, NULL, NULL, NULL));
+    answer_last_reinvite("recvonly");
+    g_assert_true(g_str_has_prefix(last_sent(), "INVITE sip:mmtel@conf-factory."));
+    before = sent->len;
+    ims_calls_free(calls);
+    for (guint i = before; i < sent->len; i++)
+        g_assert_null(strstr(g_ptr_array_index(sent, i), "a=sendrecv\r\n"));
+    g_ptr_array_free(sent, TRUE);
+    g_string_free(events, TRUE);
+}
+
+/* both REFERs refused: the focus nobody joined goes, call 2 is resumed */
+static void test_conference_refers_refused(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = NULL, *ok = NULL, *r1 = NULL, *r2 = NULL;
+    g_autofree char *f1 = NULL, *f2 = NULL, *body = sdp(32000, "sendrecv");
+
+    two_calls(calls);
+    done_ok = -1;
+    g_assert_true(ims_calls_conference(calls, op_done, NULL, NULL));
+    answer_last_reinvite("recvonly");
+    invite = g_strdup(last_sent());
+    ok = invite_response(invite, 200, "OK", NULL, body);
+    feed(ok);
+    r1 = g_strdup(find_sent("REFER ", "Replaces=in1%40far"));
+    r2 = g_strdup(find_sent("REFER ", "Replaces=in2%40far"));
+    f1 = response_to(r1, 403, "Forbidden", NULL);
+    f2 = response_to(r2, 403, "Forbidden", NULL);
+    feed(f1);
+    feed(f2);
+    g_assert_cmpint(done_ok, ==, 0);
+    g_assert_nonnull(find_sent("BYE sip:far@10.0.0.1:5060 ", NULL));
+    g_assert_cmpstr(state_of(calls, 3), ==, "");      /* the focus is gone */
+    g_assert_nonnull(strstr(last_sent(), "Call-ID: in2@far\r\n"));
+    g_assert_nonnull(strstr(last_sent(), "a=sendrecv\r\n"));
+    answer_last_reinvite("sendrecv");
+    g_assert_cmpstr(state_of(calls, 1), ==, "held");
+    g_assert_cmpstr(state_of(calls, 2), ==, "active");
     teardown(calls);
 }
 
@@ -1086,6 +1142,10 @@ static void test_conference_refer_refused(void)
     g_assert_cmpint(done_ok, ==, 0);
     g_assert_true(mpty_of(calls, 1));
     g_assert_false(mpty_of(calls, 2));
+    /* the conference has the audio: call 2 stays held, the focus stays */
+    g_assert_cmpstr(state_of(calls, 2), ==, "held");
+    g_assert_null(strstr(last_sent(), "a=sendrecv\r\n"));
+    g_assert_null(find_sent("BYE sip:far@10.0.0.1:5060 ", NULL));
     teardown(calls);
 }
 
@@ -1165,6 +1225,8 @@ int main(int argc, char **argv)
     g_test_add_func("/call/conference-hold", test_conference_hold);
     g_test_add_func("/call/conference-factory-refused", test_conference_factory_refused);
     g_test_add_func("/call/conference-refer-refused", test_conference_refer_refused);
+    g_test_add_func("/call/conference-refers-refused", test_conference_refers_refused);
+    g_test_add_func("/call/conference-freed-mid-merge", test_conference_freed_mid_merge);
     g_test_add_func("/call/conference-needs-two", test_conference_needs_two);
     g_test_add_func("/call/conference-party-by-asserted-number",
                     test_conference_party_by_asserted_number);
