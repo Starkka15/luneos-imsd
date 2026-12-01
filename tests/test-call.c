@@ -23,6 +23,7 @@ static gpointer sip_data;
 static GPtrArray *sent;           /* requests and responses, in order */
 static GString *events;           /* "state:<s> " and "media-start " in order */
 static guint media_starts;
+static guint media_stops;
 
 const char *ims_reg_vip(ImsReg *r) { (void)r; return "10.0.0.2"; }
 guint16 ims_reg_port_us(ImsReg *r) { (void)r; return 5060; }
@@ -78,7 +79,12 @@ gboolean ims_media_dtmf(ImsMedia *m, char key, gboolean start)
     return TRUE;
 }
 
-void ims_media_stop(ImsMedia *m) { (void)m; }
+void ims_media_stop(ImsMedia *m)
+{
+    (void)m;
+    media_stops++;
+    g_string_append(events, "media-stop ");
+}
 void ims_media_free(ImsMedia *m) { (void)m; }
 void ims_audiod_report(const char *lines_json) { (void)lines_json; }
 
@@ -104,6 +110,7 @@ static ImsCalls *setup(void)
     sent = g_ptr_array_new_with_free_func(g_free);
     events = g_string_new(NULL);
     media_starts = 0;
+    media_stops = 0;
     return ims_calls_new(&fake_reg, changed, NULL, NULL, NULL);
 }
 
@@ -167,6 +174,25 @@ static char *invite_response(const char *invite, int code, const char *reason,
                            "%s"
                            "Content-Length: %zu\r\n\r\n%s",
                            code, reason, via, from, to, cid, cseq, extra ? extra : "",
+                           body ? "Content-Type: application/sdp\r\n" : "",
+                           body ? strlen(body) : 0, body ? body : "");
+}
+
+/* a final response to a request we sent inside a dialog: To as it was */
+static char *response_to(const char *req, int code, const char *reason, const char *body)
+{
+    g_autofree char *via = sent_header(req, "Via");
+    g_autofree char *from = sent_header(req, "From");
+    g_autofree char *to = sent_header(req, "To");
+    g_autofree char *cid = sent_header(req, "Call-ID");
+    g_autofree char *cseq = sent_header(req, "CSeq");
+
+    return g_strdup_printf("SIP/2.0 %d %s\r\nVia: %s\r\nFrom: %s\r\nTo: %s\r\n"
+                           "Call-ID: %s\r\nCSeq: %s\r\n"
+                           "Contact: <sip:far@10.0.0.1:5060>\r\n"
+                           "%s"
+                           "Content-Length: %zu\r\n\r\n%s",
+                           code, reason, via, from, to, cid, cseq,
                            body ? "Content-Type: application/sdp\r\n" : "",
                            body ? strlen(body) : 0, body ? body : "");
 }
@@ -281,6 +307,203 @@ static void test_remote_hold_answered_recvonly(void)
     teardown(calls);
 }
 
+/* ------------------------------------------------------------- hold */
+
+static int done_ok = -1;           /* -1: not called; else the result */
+
+static void op_done(ImsCalls *calls, gboolean ok, gpointer data)
+{
+    (void)calls; (void)data;
+    done_ok = ok;
+}
+
+/* a re-INVITE from the far end in the incoming call's dialog */
+static char *far_reinvite(guint cseq, const char *dir)
+{
+    g_autofree char *body = sdp(30000, dir);
+
+    return g_strdup_printf(
+        "INVITE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKre%u\r\n"
+        "From: <sip:+31611111111@ims.example.org>;tag=far\r\n"
+        "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in1@far\r\nCSeq: %u INVITE\r\n"
+        "Contact: <sip:far@10.0.0.1:5060>\r\nContent-Type: application/sdp\r\n"
+        "Content-Length: %zu\r\n\r\n%s", cseq, cseq, strlen(body), body);
+}
+
+/* hold: a re-INVITE in the dialog with sendonly; the 2xx is ACKed with the
+ * re-INVITE's CSeq, the call is held and its media stopped. Resume:
+ * sendrecv, active again, media started again. */
+static void test_hold_and_resume(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *reinvite = NULL, *ok = NULL, *resume = NULL, *ok2 = NULL;
+    g_autofree char *cseq = NULL, *ackcseq = NULL;
+    g_autofree char *far_recvonly = sdp(30000, "recvonly"), *far_sendrecv = sdp(30000, "sendrecv");
+
+    incoming_answered(calls);
+    g_assert_cmpuint(media_starts, ==, 1);
+    done_ok = -1;
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, op_done, NULL, NULL));
+    reinvite = g_strdup(last_sent());
+    g_assert_true(g_str_has_prefix(reinvite, "INVITE sip:far@10.0.0.1:5060 SIP/2.0\r\n"));
+    g_assert_nonnull(strstr(reinvite, "a=sendonly\r\n"));
+    g_assert_nonnull(strstr(reinvite, "\r\nTo: <sip:+31611111111@ims.example.org>;tag=far\r\n"));
+    cseq = sent_header(reinvite, "CSeq");
+    g_assert_cmpstr(cseq, ==, "1 INVITE");
+    /* nothing changes before the answer */
+    g_assert_cmpint(done_ok, ==, -1);
+    g_assert_cmpuint(media_stops, ==, 0);
+    /* a second request on the call meanwhile is refused */
+    g_assert_false(ims_calls_hold(calls, 1, TRUE, NULL, NULL, NULL));
+
+    ok = response_to(reinvite, 200, "OK", far_recvonly);
+    feed(ok);
+    g_assert_true(g_str_has_prefix(last_sent(), "ACK sip:far@10.0.0.1:5060 "));
+    ackcseq = sent_header(last_sent(), "CSeq");
+    g_assert_cmpstr(ackcseq, ==, "1 ACK");
+    g_assert_cmpint(done_ok, ==, 1);
+    g_assert_cmpuint(media_stops, ==, 1);
+    g_assert_nonnull(strstr(events->str, "state:held"));
+    /* DTMF needs an active call */
+    g_assert_false(ims_calls_send_tones(calls, "1", NULL));
+
+    done_ok = -1;
+    g_assert_true(ims_calls_hold(calls, 1, FALSE, op_done, NULL, NULL));
+    resume = g_strdup(last_sent());
+    g_assert_nonnull(strstr(resume, "a=sendrecv\r\n"));
+    g_clear_pointer(&cseq, g_free);
+    cseq = sent_header(resume, "CSeq");
+    g_assert_cmpstr(cseq, ==, "2 INVITE");
+    ok2 = response_to(resume, 200, "OK", far_sendrecv);
+    feed(ok2);
+    g_assert_cmpint(done_ok, ==, 1);
+    g_assert_cmpuint(media_starts, ==, 2);
+    g_assert_true(g_str_has_suffix(events->str, "state:active media-start "));
+    teardown(calls);
+}
+
+/* the far end refuses the hold: the failure is ACKed in the re-INVITE's
+ * transaction (same branch), the call stays active, the request fails */
+static void test_hold_refused(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *reinvite = NULL, *fail = NULL, *via = NULL, *ackvia = NULL;
+
+    incoming_answered(calls);
+    done_ok = -1;
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, op_done, NULL, NULL));
+    reinvite = g_strdup(last_sent());
+    fail = response_to(reinvite, 488, "Not Acceptable Here", NULL);
+    feed(fail);
+    g_assert_true(g_str_has_prefix(last_sent(), "ACK "));
+    via = sent_header(reinvite, "Via");
+    ackvia = sent_header(last_sent(), "Via");
+    g_assert_cmpstr(via, ==, ackvia);
+    g_assert_cmpint(done_ok, ==, 0);
+    g_assert_cmpuint(media_stops, ==, 0);
+    g_assert_null(strstr(events->str, "state:held"));
+    /* and the call can be held again */
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, NULL, NULL, NULL));
+    teardown(calls);
+}
+
+/* 481 to the re-INVITE: the dialog is gone, so is the call */
+static void test_hold_481_ends_call(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *reinvite = NULL, *fail = NULL;
+
+    incoming_answered(calls);
+    done_ok = -1;
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, op_done, NULL, NULL));
+    reinvite = g_strdup(last_sent());
+    fail = response_to(reinvite, 481, "Call/Transaction Does Not Exist", NULL);
+    feed(fail);
+    g_assert_cmpint(done_ok, ==, 0);
+    {
+        GVariant *list = ims_calls_list(calls);
+
+        g_assert_cmpuint(g_variant_n_children(list), ==, 0);
+        g_variant_unref(g_variant_ref_sink(list));
+    }
+    teardown(calls);
+}
+
+/* the far end offers while our hold is in flight: 491 (RFC 3261 14.2) */
+static void test_hold_glare(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *re = far_reinvite(2, "sendrecv");
+
+    incoming_answered(calls);
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, NULL, NULL, NULL));
+    feed(re);
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 491 "));
+    teardown(calls);
+}
+
+/* held by us, the far end re-offers sendrecv: our answer keeps it held
+ * (sendonly) and starts no media */
+static void test_far_reinvite_while_held(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *reinvite = NULL, *ok = NULL, *re = far_reinvite(2, "sendrecv");
+    g_autofree char *far_recvonly = sdp(30000, "recvonly");
+
+    incoming_answered(calls);
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, NULL, NULL, NULL));
+    reinvite = g_strdup(last_sent());
+    ok = response_to(reinvite, 200, "OK", far_recvonly);
+    feed(ok);
+    feed(re);
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 200 "));
+    g_assert_nonnull(strstr(last_sent(), "a=sendonly\r\n"));
+    g_assert_cmpuint(media_starts, ==, 1);
+    teardown(calls);
+}
+
+/* the 2xx to a re-INVITE sent again: ACKed again, nothing else happens */
+static void test_reinvite_2xx_retransmission(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *reinvite = NULL, *ok = NULL;
+    g_autofree char *far_recvonly = sdp(30000, "recvonly");
+    guint n;
+
+    incoming_answered(calls);
+    done_ok = -1;
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, op_done, NULL, NULL));
+    reinvite = g_strdup(last_sent());
+    ok = response_to(reinvite, 200, "OK", far_recvonly);
+    feed(ok);
+    n = sent->len;
+    done_ok = -1;
+    feed(ok);
+    g_assert_cmpuint(sent->len, ==, n + 1);
+    g_assert_true(g_str_has_prefix(last_sent(), "ACK "));
+    g_assert_cmpint(done_ok, ==, -1);
+    g_assert_cmpuint(media_stops, ==, 1);
+    teardown(calls);
+}
+
+/* the call ends while a hold is in flight: the request fails */
+static void test_hold_fails_when_call_ends(void)
+{
+    ImsCalls *calls = setup();
+
+    incoming_answered(calls);
+    done_ok = -1;
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, op_done, NULL, NULL));
+    feed("BYE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+         "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKbye\r\n"
+         "From: <sip:+31611111111@ims.example.org>;tag=far\r\n"
+         "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in1@far\r\nCSeq: 3 BYE\r\n"
+         "Content-Length: 0\r\n\r\n");
+    g_assert_cmpint(done_ok, ==, 0);
+    teardown(calls);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -290,5 +513,12 @@ int main(int argc, char **argv)
     g_test_add_func("/call/incoming-answer-reported-before-media",
                     test_incoming_answer_reported_before_media);
     g_test_add_func("/call/remote-hold-answered-recvonly", test_remote_hold_answered_recvonly);
+    g_test_add_func("/call/hold-and-resume", test_hold_and_resume);
+    g_test_add_func("/call/hold-refused", test_hold_refused);
+    g_test_add_func("/call/hold-481-ends-call", test_hold_481_ends_call);
+    g_test_add_func("/call/hold-glare", test_hold_glare);
+    g_test_add_func("/call/far-reinvite-while-held", test_far_reinvite_while_held);
+    g_test_add_func("/call/reinvite-2xx-retransmission", test_reinvite_2xx_retransmission);
+    g_test_add_func("/call/hold-fails-when-call-ends", test_hold_fails_when_call_ends);
     return g_test_run();
 }

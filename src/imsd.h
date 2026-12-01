@@ -285,6 +285,8 @@ typedef enum {
 
 typedef struct _ImsCalls ImsCalls;
 typedef void (*ImsCallsFunc)(ImsCalls *calls, gpointer user_data);
+/* the end of a request that takes a SIP round trip (hold, resume, swap) */
+typedef void (*ImsCallsDoneFunc)(ImsCalls *calls, gboolean ok, gpointer user_data);
 typedef void (*ImsCallsDisconnectFunc)(ImsCalls *calls, guint id, ImsCallEnd why,
                                        gpointer user_data);
 
@@ -297,6 +299,11 @@ guint ims_calls_dial(ImsCalls *calls, const char *number, GError **error);
 gboolean ims_calls_answer(ImsCalls *calls, guint id, GError **error);
 gboolean ims_calls_hangup(ImsCalls *calls, guint id, ImsCallHangup how, GError **error);
 gboolean ims_calls_send_tones(ImsCalls *calls, const char *tones, GError **error);
+/* hold (or resume) our side of a call: a re-INVITE with sendonly (sendrecv),
+ * TS 24.610 4.5.2. The state follows the 2xx; done runs then, or with FALSE
+ * on a failure. Only one such request per call at a time. */
+gboolean ims_calls_hold(ImsCalls *calls, guint id, gboolean hold,
+                        ImsCallsDoneFunc done, gpointer user_data, GError **error);
 void ims_calls_drop_all(ImsCalls *calls);
 /* a(usbss): id, state, incoming, number, name */
 GVariant *ims_calls_list(ImsCalls *calls);

@@ -8,6 +8,11 @@
  * CANCEL, UPDATE and re-INVITE inside the dialog. DTMF as RFC 4733
  * telephone-events.
  *
+ * Hold (TS 24.610 4.5.2): we hold our side with a re-INVITE whose SDP is
+ * sendonly (inactive when the far end holds us too) and resume it with
+ * sendrecv; the call's media runs only while it is active. A far end that
+ * holds us is answered recvonly and the call stays active.
+ *
  * Preconditions (RFC 3312) are not supported: we do not list them and
  * refuse an INVITE that requires them.
  *
@@ -62,6 +67,14 @@ typedef struct {
     char *media_key;                 /* what the running media was started for */
     guint64 sdp_id;
     guint sdp_ver;
+
+    /* our re-INVITE in flight (hold or resume): its branch is set while it is */
+    char *reinvite_branch;
+    guint32 reinvite_cseq;
+    gboolean reinvite_hold;
+    guint32 acked_cseq;              /* the last re-INVITE whose 2xx we ACKed */
+    ImsCallsDoneFunc op_done;
+    gpointer op_data;
 } Call;
 
 struct _ImsCalls {
@@ -322,8 +335,22 @@ static void set_state(Call *c, ImsCallState s)
     changed(c->calls);
 }
 
+/* the end of the request in flight on this call, if one is */
+static void op_finish(Call *c, gboolean ok)
+{
+    ImsCallsDoneFunc done = c->op_done;
+    gpointer data = c->op_data;
+
+    g_clear_pointer(&c->reinvite_branch, g_free);
+    c->op_done = NULL;
+    c->op_data = NULL;
+    if (done)
+        done(c->calls, ok, data);
+}
+
 static void call_free(Call *c)
 {
+    op_finish(c, FALSE);
     ims_media_free(c->media);
     ims_sdp_media_clear(&c->remote);
     g_free(c->media_key);
@@ -352,7 +379,7 @@ static void end_call(Call *c, ImsCallEnd why)
     g_message("call %u ended (%s)", id, why == IMS_CALL_END_LOCAL ? "local" :
               why == IMS_CALL_END_REMOTE ? "remote" : "error");
     calls->calls = g_list_remove(calls->calls, c);
-    call_free(c);
+    call_free(c);                     /* fails a request still in flight */
     changed(calls);
     if (calls->disconnected)
         calls->disconnected(calls, id, why, calls->user_data);
@@ -389,6 +416,14 @@ static void start_media(Call *c)
     c->media_on = TRUE;
 }
 
+/* a held call plays and sends nothing: the active one has the audio */
+static void stop_media(Call *c)
+{
+    if (!c->media_on)
+        return;
+    ims_media_stop(c->media);
+    c->media_on = FALSE;
+}
 
 static gboolean take_sdp(Call *c, osip_message_t *msg)
 {
@@ -513,6 +548,47 @@ static void send_cancel(Call *c)
     }
 }
 
+/* ACK for a final response to our re-INVITE: a 2xx's is a new transaction,
+ * a failure's reuses the re-INVITE's branch; both inside the dialog */
+static void send_reinvite_ack(Call *c, guint32 cseq, const char *branch)
+{
+    g_autofree char *msg = build_request(c, "ACK", c->remote_target, cseq, branch,
+                                         c->route, NULL, NULL);
+    GError *e = NULL;
+
+    if (!ims_reg_send(c->calls->reg, msg, &e)) {
+        g_warning("call %u: ACK: %s", c->id, e->message);
+        g_error_free(e);
+    }
+}
+
+/* our new offer: sendonly to hold, sendrecv to resume, never sending to a
+ * far end that holds us */
+static gboolean send_reinvite(Call *c, gboolean hold)
+{
+    g_autofree char *sdp = ims_sdp_reoffer(ims_reg_vip(c->calls->reg),
+                                           ims_media_port(c->media), &c->remote,
+                                           c->sdp_id, ++c->sdp_ver, hold,
+                                           !c->remote.send);
+    g_autofree char *branch = ims_random_token(8);
+    g_autofree char *msg = NULL;
+    guint32 cseq = ++c->local_cseq;
+    GError *e = NULL;
+
+    msg = build_request(c, "INVITE", c->remote_target, cseq, branch, c->route,
+                        "Allow: " CALL_ALLOW "\r\n", sdp);
+    if (!ims_reg_send(c->calls->reg, msg, &e)) {
+        g_warning("call %u: re-INVITE: %s", c->id, e->message);
+        g_error_free(e);
+        return FALSE;
+    }
+    c->reinvite_branch = g_steal_pointer(&branch);
+    c->reinvite_cseq = cseq;
+    c->reinvite_hold = hold;
+    g_message("call %u: %s", c->id, hold ? "holding" : "resuming");
+    return TRUE;
+}
+
 /* ------------------------------------------------------- responses (UAS) */
 
 static char *build_response(osip_message_t *req, int code, const char *to_tag,
@@ -635,6 +711,45 @@ static void send_prack(Call *c, osip_message_t *msg, guint32 rseq)
         g_warning("call %u: PRACK: %s", c->id, e->message);
         g_error_free(e);
     }
+}
+
+/* the answer to our hold or resume */
+static void reinvite_response(Call *c, osip_message_t *msg)
+{
+    int code = msg->status_code;
+    guint32 cseq = (guint32)strtoul(msg->cseq->number, NULL, 10);
+
+    if (code < 200)
+        return;
+    if (!c->reinvite_branch || cseq != c->reinvite_cseq) {
+        /* a 2xx sent again after we ACKed it: ACK it again */
+        if (code < 300 && cseq == c->acked_cseq)
+            send_reinvite_ack(c, cseq, NULL);
+        return;
+    }
+    if (code >= 300) {
+        send_reinvite_ack(c, cseq, c->reinvite_branch);
+        g_message("call %u: %s refused: %d", c->id, c->reinvite_hold ? "hold" : "resume",
+                  code);
+        /* the dialog is gone (RFC 3261 14.1) */
+        if (code == 408 || code == 481) {
+            end_call(c, IMS_CALL_END_ERROR);
+            return;
+        }
+        op_finish(c, FALSE);
+        return;
+    }
+    send_reinvite_ack(c, cseq, NULL);
+    c->acked_cseq = cseq;
+    take_sdp(c, msg);
+    if (c->reinvite_hold) {
+        stop_media(c);
+        set_state(c, IMS_CALL_HELD);
+    } else {
+        set_state(c, IMS_CALL_ACTIVE);
+        start_media(c);
+    }
+    op_finish(c, TRUE);
 }
 
 static void mo_response(Call *c, osip_message_t *msg)
@@ -816,10 +931,19 @@ static void in_dialog(Call *c, osip_message_t *msg, ImsTpKind kind,
         g_autofree char *contact = ims_reg_contact(calls->reg);
         g_autofree char *extra = g_strdup_printf("Contact: %s\r\nAllow: " CALL_ALLOW "\r\n",
                                                  contact);
+        gboolean held;
 
+        if (!strcmp(m, "INVITE") && c->reinvite_branch) {
+            /* both ends offering at once (RFC 3261 14.2) */
+            respond(calls, msg, 491, NULL, "Retry-After: 2\r\n", NULL, kind, peer,
+                    pport, lport);
+            return;
+        }
+        /* what we hold stays held whatever the far end offers */
+        held = c->state == IMS_CALL_HELD;
         if (take_sdp(c, msg)) {
             answer = ims_sdp_answer(ims_reg_vip(calls->reg), ims_media_port(c->media),
-                                    &c->remote, c->sdp_id, ++c->sdp_ver, FALSE);
+                                    &c->remote, c->sdp_id, ++c->sdp_ver, held);
             if (c->media_on)
                 start_media(c);        /* the far end moved */
         }
@@ -845,7 +969,12 @@ void ims_calls_sip(ImsReg *reg, void *message, ImsTpKind kind, const char *peer,
     c = find(calls, cid);
     osip_free(cid);
     if (MSG_IS_RESPONSE(msg)) {
-        if (c && !c->incoming)
+        if (!c)
+            return;
+        if (!g_strcmp0(msg->cseq->method, "INVITE") &&
+            (guint32)strtoul(msg->cseq->number, NULL, 10) != c->invite_cseq)
+            reinvite_response(c, msg);
+        else if (!c->incoming)
             mo_response(c, msg);
         return;
     }
@@ -904,7 +1033,13 @@ void ims_calls_free(ImsCalls *calls)
     ims_reg_set_sip_handler(calls->reg, NULL, NULL);
     if (calls->dtmf_timer)
         g_source_remove(calls->dtmf_timer);
-    g_list_free_full(calls->calls, (GDestroyNotify)call_free);
+    /* one by one: a request's failure can end another call */
+    while (calls->calls) {
+        Call *c = calls->calls->data;
+
+        calls->calls = g_list_remove(calls->calls, c);
+        call_free(c);
+    }
     g_string_free(calls->dtmf_queue, TRUE);
     g_free(calls->audiod_last);
     g_free(calls);
@@ -1046,6 +1181,29 @@ gboolean ims_calls_hangup(ImsCalls *calls, guint id, ImsCallHangup how, GError *
     }
     send_in_dialog(c, "BYE", NULL, NULL);
     end_call(c, IMS_CALL_END_LOCAL);
+    return TRUE;
+}
+
+gboolean ims_calls_hold(ImsCalls *calls, guint id, gboolean hold,
+                        ImsCallsDoneFunc done, gpointer user_data, GError **error)
+{
+    Call *c = find_id(calls, id);
+
+    if (!c || c->state != (hold ? IMS_CALL_ACTIVE : IMS_CALL_HELD) || !c->confirmed) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no %s call %u",
+                    hold ? "active" : "held", id);
+        return FALSE;
+    }
+    if (c->reinvite_branch) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "call %u: a request is in flight", id);
+        return FALSE;
+    }
+    if (!send_reinvite(c, hold)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "call %u: re-INVITE not sent", id);
+        return FALSE;
+    }
+    c->op_done = done;
+    c->op_data = user_data;
     return TRUE;
 }
 
