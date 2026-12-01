@@ -13,6 +13,10 @@
  * sendrecv; the call's media runs only while it is active. A far end that
  * holds us is answered recvonly and the call stays active.
  *
+ * Two calls at most: an INVITE while a call is up waits (180) until it is
+ * answered with the active call held or ended; a dial while a call is
+ * active holds that call first.
+ *
  * Preconditions (RFC 3312) are not supported: we do not list them and
  * refuse an INVITE that requires them.
  *
@@ -73,6 +77,7 @@ typedef struct {
     guint32 reinvite_cseq;
     gboolean reinvite_hold;
     guint32 acked_cseq;              /* the last re-INVITE whose 2xx we ACKed */
+    char *pending_invite;            /* MO: sent once the active call is held */
     ImsCallsDoneFunc op_done;
     gpointer op_data;
 } Call;
@@ -274,6 +279,24 @@ static Call *find_id(ImsCalls *calls, guint id)
     return NULL;
 }
 
+static Call *find_state(ImsCalls *calls, ImsCallState state)
+{
+    for (GList *l = calls->calls; l; l = l->next) {
+        Call *c = l->data;
+
+        if (c->state == state)
+            return c;
+    }
+    return NULL;
+}
+
+/* a call not set up yet: one at a time */
+static gboolean have_setup(ImsCalls *calls)
+{
+    return find_state(calls, IMS_CALL_INCOMING) || find_state(calls, IMS_CALL_WAITING) ||
+           find_state(calls, IMS_CALL_DIALING) || find_state(calls, IMS_CALL_ALERTING);
+}
+
 static guint free_id(ImsCalls *calls)
 {
     for (guint id = 1; ; id++)
@@ -368,6 +391,7 @@ static void call_free(Call *c)
     g_free(c->request_uri);
     g_free(c->invite_branch);
     g_free(c->peer);
+    g_free(c->pending_invite);
     g_free(c);
 }
 
@@ -849,8 +873,7 @@ static void new_invite(ImsCalls *calls, osip_message_t *msg, ImsTpKind kind,
                 kind, peer, pport, lport);
         return;
     }
-    if (calls->calls) {
-        /* no call waiting yet */
+    if (g_list_length(calls->calls) >= 2 || have_setup(calls)) {
         respond(calls, msg, 486, tag, NULL, NULL, kind, peer, pport, lport);
         return;
     }
@@ -858,7 +881,7 @@ static void new_invite(ImsCalls *calls, osip_message_t *msg, ImsTpKind kind,
     c->calls = calls;
     c->id = free_id(calls);
     c->incoming = TRUE;
-    c->state = IMS_CALL_INCOMING;
+    c->state = calls->calls ? IMS_CALL_WAITING : IMS_CALL_INCOMING;
     if (osip_call_id_to_str(msg->call_id, &cid) == 0) {
         c->call_id = g_strdup(cid);
         osip_free(cid);
@@ -892,7 +915,7 @@ static void new_invite(ImsCalls *calls, osip_message_t *msg, ImsTpKind kind,
     calls->calls = g_list_append(calls->calls, c);
     respond(calls, msg, 100, NULL, NULL, NULL, kind, peer, pport, lport);
     invite_response(c, 180, NULL);
-    g_message("call %u: incoming", c->id);
+    g_message("call %u: %s", c->id, ims_call_state_name(c->state));
     changed(calls);
     if (calls->ring)
         calls->ring(calls, calls->user_data);
@@ -916,7 +939,7 @@ static void in_dialog(Call *c, osip_message_t *msg, ImsTpKind kind,
     }
     if (!strcmp(m, "CANCEL")) {
         respond(calls, msg, 200, NULL, NULL, NULL, kind, peer, pport, lport);
-        if (c->incoming && c->state == IMS_CALL_INCOMING) {
+        if (c->incoming && (c->state == IMS_CALL_INCOMING || c->state == IMS_CALL_WAITING)) {
             invite_response(c, 487, NULL);
             end_call(c, IMS_CALL_END_REMOTE);
         }
@@ -1006,6 +1029,7 @@ const char *ims_call_state_name(ImsCallState s)
     case IMS_CALL_INCOMING: return "incoming";
     case IMS_CALL_ACTIVE: return "active";
     case IMS_CALL_HELD: return "held";
+    case IMS_CALL_WAITING: return "waiting";
     }
     return "unknown";
 }
@@ -1084,21 +1108,48 @@ static char *dial_uri(ImsCalls *calls, const char *number, GError **error)
     }
 }
 
+/* the active call is held (or not): send the second call's INVITE */
+static void dial_held(ImsCalls *calls, gboolean ok, gpointer data)
+{
+    Call *c = find_id(calls, GPOINTER_TO_UINT(data));
+    g_autofree char *msg = NULL;
+    GError *e = NULL;
+
+    if (!c || !c->pending_invite)
+        return;                         /* hung up meanwhile */
+    msg = g_steal_pointer(&c->pending_invite);
+    if (!ok) {
+        g_message("call %u: the active call could not be held", c->id);
+        end_call(c, IMS_CALL_END_ERROR);
+        return;
+    }
+    if (!ims_reg_send(calls->reg, msg, &e)) {
+        g_warning("call %u: INVITE: %s", c->id, e->message);
+        g_error_free(e);
+        end_call(c, IMS_CALL_END_ERROR);
+        return;
+    }
+    g_message("call %u: dialing", c->id);
+}
+
 guint ims_calls_dial(ImsCalls *calls, const char *number, GError **error)
 {
     ImsReg *reg = calls->reg;
     g_autofree char *ruri = NULL, *sdp = NULL, *msg = NULL, *route = NULL;
     g_autofree char *tag = ims_random_token(6), *cid = ims_random_token(12);
     g_autofree char *extra = NULL;
-    Call *c;
+    Call *c, *hold;
 
     if (ims_reg_state(reg) != IMS_REG_REGISTERED || !ims_reg_voice(reg)) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_CONNECTED,
                     "IMS voice is not registered");
         return 0;
     }
-    if (calls->calls) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "a call is already up");
+    /* a second call: next to a held one, or after holding the active one */
+    hold = find_state(calls, IMS_CALL_ACTIVE);
+    if (g_list_length(calls->calls) >= 2 || have_setup(calls) ||
+        (hold && (hold->reinvite_branch || !hold->confirmed))) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "no room for another call");
         return 0;
     }
     if (!(ruri = dial_uri(calls, number, error)))
@@ -1133,6 +1184,20 @@ guint ims_calls_dial(ImsCalls *calls, const char *number, GError **error)
                             CALL_ALLOW);
     msg = build_request(c, "INVITE", ruri, c->invite_cseq, c->invite_branch, route,
                         extra, sdp);
+    if (hold) {
+        /* the INVITE goes out once the active call is held */
+        c->pending_invite = g_steal_pointer(&msg);
+        calls->calls = g_list_append(calls->calls, c);
+        if (!ims_calls_hold(calls, hold->id, TRUE, dial_held, GUINT_TO_POINTER(c->id),
+                            error)) {
+            calls->calls = g_list_remove(calls->calls, c);
+            call_free(c);
+            return 0;
+        }
+        g_message("call %u: dialing once call %u is held", c->id, hold->id);
+        changed(calls);
+        return c->id;
+    }
     if (!ims_reg_send(reg, msg, error)) {
         call_free(c);
         return 0;
@@ -1148,8 +1213,14 @@ gboolean ims_calls_answer(ImsCalls *calls, guint id, GError **error)
     Call *c = find_id(calls, id);
     g_autofree char *answer = NULL;
 
-    if (!c || !c->incoming || c->state != IMS_CALL_INCOMING) {
+    if (!c || !c->incoming ||
+        (c->state != IMS_CALL_INCOMING && c->state != IMS_CALL_WAITING)) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no call %u to answer", id);
+        return FALSE;
+    }
+    if (find_state(calls, IMS_CALL_ACTIVE)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY,
+                    "hold or end the active call first");
         return FALSE;
     }
     answer = ims_sdp_answer(ims_reg_vip(calls->reg), ims_media_port(c->media),
@@ -1168,8 +1239,13 @@ gboolean ims_calls_hangup(ImsCalls *calls, guint id, ImsCallHangup how, GError *
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no call %u", id);
         return FALSE;
     }
-    if (c->incoming && c->state == IMS_CALL_INCOMING) {
+    if (c->incoming && (c->state == IMS_CALL_INCOMING || c->state == IMS_CALL_WAITING)) {
         invite_response(c, how == IMS_CALL_HANGUP_BUSY ? 486 : 603, NULL);
+        end_call(c, IMS_CALL_END_LOCAL);
+        return TRUE;
+    }
+    if (c->pending_invite) {
+        /* its INVITE never went out */
         end_call(c, IMS_CALL_END_LOCAL);
         return TRUE;
     }
@@ -1198,12 +1274,106 @@ gboolean ims_calls_hold(ImsCalls *calls, guint id, gboolean hold,
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "call %u: a request is in flight", id);
         return FALSE;
     }
+    if (!hold && find_state(calls, IMS_CALL_ACTIVE)) {
+        /* two calls with the audio at once */
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "hold or end the active call first");
+        return FALSE;
+    }
     if (!send_reinvite(c, hold)) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "call %u: re-INVITE not sent", id);
         return FALSE;
     }
     c->op_done = done;
     c->op_data = user_data;
+    return TRUE;
+}
+
+typedef struct {
+    guint next;                        /* the call to take, 0: none */
+    gboolean answer;                   /* next waits for an answer, else is held */
+    ImsCallsDoneFunc done;
+    gpointer user_data;
+} Swap;
+
+static void swap_finish(ImsCalls *calls, Swap *sw, gboolean ok)
+{
+    if (sw->done)
+        sw->done(calls, ok, sw->user_data);
+    g_free(sw);
+}
+
+static void swap_resumed(ImsCalls *calls, gboolean ok, gpointer data)
+{
+    swap_finish(calls, data, ok);
+}
+
+/* the second half: take the waiting call or the held one */
+static void swap_take(ImsCalls *calls, Swap *sw)
+{
+    Call *n;
+
+    if (!sw->next) {
+        swap_finish(calls, sw, TRUE);
+        return;
+    }
+    n = find_id(calls, sw->next);
+    if (!n) {
+        swap_finish(calls, sw, FALSE);  /* it ended meanwhile */
+        return;
+    }
+    if (sw->answer) {
+        swap_finish(calls, sw, ims_calls_answer(calls, n->id, NULL));
+        return;
+    }
+    if (!ims_calls_hold(calls, n->id, FALSE, swap_resumed, sw, NULL))
+        swap_finish(calls, sw, FALSE);
+}
+
+static void swap_held(ImsCalls *calls, gboolean ok, gpointer data)
+{
+    if (!ok)
+        swap_finish(calls, data, FALSE);
+    else
+        swap_take(calls, data);
+}
+
+gboolean ims_calls_swap(ImsCalls *calls, gboolean hangup_active,
+                        ImsCallsDoneFunc done, gpointer user_data, GError **error)
+{
+    Call *a = find_state(calls, IMS_CALL_ACTIVE);
+    Call *h = find_state(calls, IMS_CALL_HELD);
+    Call *w = find_state(calls, IMS_CALL_WAITING);
+    Swap *sw;
+
+    if (!w)
+        w = find_state(calls, IMS_CALL_INCOMING);
+    if (!a && !h && !w) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no call to swap");
+        return FALSE;
+    }
+    if (a && !hangup_active && (a->reinvite_branch || !a->confirmed)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_BUSY, "call %u: a request is in flight",
+                    a->id);
+        return FALSE;
+    }
+    sw = g_new0(Swap, 1);
+    sw->next = w ? w->id : h ? h->id : 0;
+    sw->answer = w != NULL;
+    sw->done = done;
+    sw->user_data = user_data;
+    if (!a) {
+        swap_take(calls, sw);
+        return TRUE;
+    }
+    if (hangup_active) {
+        ims_calls_hangup(calls, a->id, IMS_CALL_HANGUP_TERMINATE, NULL);
+        swap_take(calls, sw);
+        return TRUE;
+    }
+    if (!ims_calls_hold(calls, a->id, TRUE, swap_held, sw, error)) {
+        g_free(sw);
+        return FALSE;
+    }
     return TRUE;
 }
 

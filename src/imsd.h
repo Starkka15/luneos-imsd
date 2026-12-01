@@ -268,7 +268,8 @@ typedef enum {
     IMS_CALL_ALERTING,
     IMS_CALL_INCOMING,
     IMS_CALL_ACTIVE,
-    IMS_CALL_HELD
+    IMS_CALL_HELD,
+    IMS_CALL_WAITING                  /* incoming while another call is up */
 } ImsCallState;
 
 typedef enum {
@@ -303,6 +304,12 @@ gboolean ims_calls_send_tones(ImsCalls *calls, const char *tones, GError **error
  * TS 24.610 4.5.2. The state follows the 2xx; done runs then, or with FALSE
  * on a failure. Only one such request per call at a time. */
 gboolean ims_calls_hold(ImsCalls *calls, guint id, gboolean hold,
+                        ImsCallsDoneFunc done, gpointer user_data, GError **error);
+/* TS 22.030 CHLD 2 (hangup_active FALSE) and CHLD 1 (TRUE), as oFono's
+ * HoldAndAnswer, SwapCalls and ReleaseAndAnswer want them: hold (or end)
+ * the active call, then answer the waiting call or else resume the held
+ * one. done runs once all of it is through. */
+gboolean ims_calls_swap(ImsCalls *calls, gboolean hangup_active,
                         ImsCallsDoneFunc done, gpointer user_data, GError **error);
 void ims_calls_drop_all(ImsCalls *calls);
 /* a(usbss): id, state, incoming, number, name */

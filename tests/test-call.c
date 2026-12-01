@@ -504,6 +504,298 @@ static void test_hold_fails_when_call_ends(void)
     teardown(calls);
 }
 
+/* ------------------------------------------------- two calls, swap */
+
+/* a second incoming call, from another number in its own dialog */
+static char *second_invite(const char *call_id, const char *number)
+{
+    g_autofree char *offer = sdp(31000, "sendrecv");
+
+    return g_strdup_printf(
+        "INVITE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bK%s\r\n"
+        "From: <sip:%s@ims.example.org>;tag=far2\r\n"
+        "To: <sip:me@ims.example.org>\r\nCall-ID: %s\r\nCSeq: 1 INVITE\r\n"
+        "Contact: <sip:far2@10.0.0.1:5060>\r\nContent-Type: application/sdp\r\n"
+        "Content-Length: %zu\r\n\r\n%s", call_id, number, call_id, strlen(offer), offer);
+}
+
+static const char *state_of(ImsCalls *calls, guint want)
+{
+    static char state[16];
+    GVariant *list = ims_calls_list(calls);
+    GVariantIter it;
+    guint id;
+    const char *st, *number, *name;
+    gboolean incoming;
+
+    state[0] = '\0';
+    g_variant_iter_init(&it, list);
+    while (g_variant_iter_next(&it, "(u&sb&s&s)", &id, &st, &incoming, &number, &name))
+        if (id == want)
+            g_strlcpy(state, st, sizeof(state));
+    g_variant_unref(g_variant_ref_sink(list));
+    return state;
+}
+
+/* the hold re-INVITE we just sent, answered */
+static void answer_last_reinvite(const char *dir)
+{
+    g_autofree char *reinvite = g_strdup(last_sent());
+    g_autofree char *body = sdp(30000, dir);
+    g_autofree char *ok = NULL;
+
+    g_assert_true(g_str_has_prefix(reinvite, "INVITE sip:far"));
+    ok = response_to(reinvite, 200, "OK", body);
+    feed(ok);
+}
+
+/* an INVITE while a call is up waits: 180, state waiting; a third is busy */
+static void test_call_waiting(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *in2 = second_invite("in2@far", "+31622222222");
+    g_autofree char *in3 = second_invite("in3@far", "+31633333333");
+
+    incoming_answered(calls);
+    feed(in2);
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 180 "));
+    g_assert_cmpstr(state_of(calls, 2), ==, "waiting");
+    g_assert_cmpstr(state_of(calls, 1), ==, "active");
+    /* answering it while the first is active is refused */
+    g_assert_false(ims_calls_answer(calls, 2, NULL));
+    feed(in3);
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 486 "));
+    teardown(calls);
+}
+
+/* HoldAndAnswer: the active call is held, then the waiting one answered;
+ * the audio moves with it */
+static void test_hold_and_answer(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *in2 = second_invite("in2@far", "+31622222222");
+
+    incoming_answered(calls);
+    feed(in2);
+    done_ok = -1;
+    g_assert_true(ims_calls_swap(calls, FALSE, op_done, NULL, NULL));
+    g_assert_nonnull(strstr(last_sent(), "a=sendonly\r\n"));
+    g_assert_cmpint(done_ok, ==, -1);
+    answer_last_reinvite("recvonly");
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 200 "));
+    g_assert_nonnull(strstr(last_sent(), "Call-ID: in2@far\r\n"));
+    g_assert_cmpint(done_ok, ==, 1);
+    g_assert_cmpstr(state_of(calls, 1), ==, "held");
+    g_assert_cmpstr(state_of(calls, 2), ==, "active");
+    /* each change lists both calls: held + waiting, then held + active */
+    g_assert_true(g_str_has_suffix(events->str, "media-stop state:held state:waiting "
+                                                "state:held state:active media-start "));
+    teardown(calls);
+}
+
+/* SwapCalls: active held, held resumed, one after the other */
+static void test_swap_active_and_held(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *in2 = second_invite("in2@far", "+31622222222");
+
+    incoming_answered(calls);
+    feed(in2);
+    g_assert_true(ims_calls_swap(calls, FALSE, NULL, NULL, NULL));
+    answer_last_reinvite("recvonly");
+    feed("ACK sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+         "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKin2a\r\n"
+         "From: <sip:+31622222222@ims.example.org>;tag=far2\r\n"
+         "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in2@far\r\nCSeq: 1 ACK\r\n"
+         "Content-Length: 0\r\n\r\n");
+    /* call 2 active, call 1 held: swap them back */
+    done_ok = -1;
+    g_assert_true(ims_calls_swap(calls, FALSE, op_done, NULL, NULL));
+    g_assert_nonnull(strstr(last_sent(), "Call-ID: in2@far\r\n"));
+    g_assert_nonnull(strstr(last_sent(), "a=sendonly\r\n"));
+    answer_last_reinvite("recvonly");
+    /* then the resume of call 1 */
+    g_assert_nonnull(strstr(last_sent(), "Call-ID: in1@far\r\n"));
+    g_assert_nonnull(strstr(last_sent(), "a=sendrecv\r\n"));
+    g_assert_cmpint(done_ok, ==, -1);
+    answer_last_reinvite("sendrecv");
+    g_assert_cmpint(done_ok, ==, 1);
+    g_assert_cmpstr(state_of(calls, 1), ==, "active");
+    g_assert_cmpstr(state_of(calls, 2), ==, "held");
+    teardown(calls);
+}
+
+/* ReleaseAndAnswer: the active call ends, the waiting one is answered */
+static void test_release_and_answer(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *in2 = second_invite("in2@far", "+31622222222");
+    gboolean saw_bye = FALSE;
+
+    incoming_answered(calls);
+    feed(in2);
+    done_ok = -1;
+    g_assert_true(ims_calls_swap(calls, TRUE, op_done, NULL, NULL));
+    for (guint i = 0; i < sent->len; i++)
+        if (g_str_has_prefix(g_ptr_array_index(sent, i), "BYE sip:far@"))
+            saw_bye = TRUE;
+    g_assert_true(saw_bye);
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 200 "));
+    g_assert_nonnull(strstr(last_sent(), "Call-ID: in2@far\r\n"));
+    g_assert_cmpint(done_ok, ==, 1);
+    g_assert_cmpstr(state_of(calls, 1), ==, "");
+    g_assert_cmpstr(state_of(calls, 2), ==, "active");
+    teardown(calls);
+}
+
+/* the hold is refused: the waiting call keeps waiting, the swap fails */
+static void test_swap_hold_refused(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *in2 = second_invite("in2@far", "+31622222222");
+    g_autofree char *reinvite = NULL, *fail = NULL;
+
+    incoming_answered(calls);
+    feed(in2);
+    done_ok = -1;
+    g_assert_true(ims_calls_swap(calls, FALSE, op_done, NULL, NULL));
+    reinvite = g_strdup(last_sent());
+    fail = response_to(reinvite, 488, "Not Acceptable Here", NULL);
+    feed(fail);
+    g_assert_cmpint(done_ok, ==, 0);
+    g_assert_cmpstr(state_of(calls, 1), ==, "active");
+    g_assert_cmpstr(state_of(calls, 2), ==, "waiting");
+    teardown(calls);
+}
+
+/* a dial while a call is active holds it first; the INVITE follows the 2xx */
+static void test_dial_holds_active_first(void)
+{
+    ImsCalls *calls = setup();
+    guint n;
+
+    incoming_answered(calls);
+    g_assert_cmpuint(ims_calls_dial(calls, "+31633333333", NULL), ==, 2);
+    g_assert_nonnull(strstr(last_sent(), "a=sendonly\r\n"));
+    g_assert_cmpstr(state_of(calls, 2), ==, "dialing");
+    n = sent->len;
+    answer_last_reinvite("recvonly");
+    g_assert_cmpuint(sent->len, ==, n + 2);         /* the ACK, then the INVITE */
+    g_assert_true(g_str_has_prefix(last_sent(), "INVITE tel:+31633333333 "));
+    g_assert_cmpstr(state_of(calls, 1), ==, "held");
+    /* a third is no room */
+    g_assert_cmpuint(ims_calls_dial(calls, "+31644444444", NULL), ==, 0);
+    teardown(calls);
+}
+
+/* the hold for a dial is refused: the new call ends, its INVITE never goes */
+static void test_dial_hold_refused(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *reinvite = NULL, *fail = NULL;
+
+    incoming_answered(calls);
+    g_assert_cmpuint(ims_calls_dial(calls, "+31633333333", NULL), ==, 2);
+    reinvite = g_strdup(last_sent());
+    fail = response_to(reinvite, 488, "Not Acceptable Here", NULL);
+    feed(fail);
+    g_assert_cmpstr(state_of(calls, 2), ==, "");
+    g_assert_cmpstr(state_of(calls, 1), ==, "active");
+    for (guint i = 0; i < sent->len; i++)
+        g_assert_false(g_str_has_prefix(g_ptr_array_index(sent, i), "INVITE tel:"));
+    teardown(calls);
+}
+
+/* hung up before its INVITE went out: no CANCEL, no INVITE after the hold */
+static void test_dial_hangup_before_invite(void)
+{
+    ImsCalls *calls = setup();
+
+    incoming_answered(calls);
+    g_assert_cmpuint(ims_calls_dial(calls, "+31633333333", NULL), ==, 2);
+    g_assert_true(ims_calls_hangup(calls, 2, IMS_CALL_HANGUP_TERMINATE, NULL));
+    g_assert_cmpstr(state_of(calls, 2), ==, "");
+    answer_last_reinvite("recvonly");
+    for (guint i = 0; i < sent->len; i++) {
+        g_assert_false(g_str_has_prefix(g_ptr_array_index(sent, i), "INVITE tel:"));
+        g_assert_false(g_str_has_prefix(g_ptr_array_index(sent, i), "CANCEL "));
+    }
+    teardown(calls);
+}
+
+/* the waiting caller gives up: 487 to its INVITE */
+static void test_waiting_cancelled(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *in2 = second_invite("in2@far", "+31622222222");
+
+    incoming_answered(calls);
+    feed(in2);
+    feed("CANCEL sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+         "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKin2@far\r\n"
+         "From: <sip:+31622222222@ims.example.org>;tag=far2\r\n"
+         "To: <sip:me@ims.example.org>\r\nCall-ID: in2@far\r\nCSeq: 1 CANCEL\r\n"
+         "Content-Length: 0\r\n\r\n");
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 487 "));
+    g_assert_cmpstr(state_of(calls, 2), ==, "");
+    teardown(calls);
+}
+
+/* two calls up, the hold of the active one refused: the held one is not
+ * resumed (two calls with the audio) and the swap fails */
+static void test_swap_hold_refused_keeps_held(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *in2 = second_invite("in2@far", "+31622222222");
+    g_autofree char *reinvite = NULL, *fail = NULL;
+    guint n;
+
+    incoming_answered(calls);
+    feed(in2);
+    g_assert_true(ims_calls_swap(calls, FALSE, NULL, NULL, NULL));
+    answer_last_reinvite("recvonly");             /* 1 held, 2 active */
+    feed("ACK sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+         "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKin2b\r\n"
+         "From: <sip:+31622222222@ims.example.org>;tag=far2\r\n"
+         "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in2@far\r\nCSeq: 1 ACK\r\n"
+         "Content-Length: 0\r\n\r\n");
+    done_ok = -1;
+    g_assert_true(ims_calls_swap(calls, FALSE, op_done, NULL, NULL));
+    reinvite = g_strdup(last_sent());
+    fail = response_to(reinvite, 488, "Not Acceptable Here", NULL);
+    n = sent->len;
+    feed(fail);
+    g_assert_cmpuint(sent->len, ==, n + 1);         /* the ACK, no resume */
+    g_assert_cmpint(done_ok, ==, 0);
+    g_assert_cmpstr(state_of(calls, 1), ==, "held");
+    g_assert_cmpstr(state_of(calls, 2), ==, "active");
+    /* and resuming call 1 by itself is refused while 2 is active */
+    g_assert_false(ims_calls_hold(calls, 1, FALSE, NULL, NULL, NULL));
+    teardown(calls);
+}
+
+/* one call held, another waiting: the swap answers the waiting one */
+static void test_swap_held_and_waiting(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *in2 = second_invite("in2@far", "+31622222222");
+
+    incoming_answered(calls);
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, NULL, NULL, NULL));
+    answer_last_reinvite("recvonly");
+    feed(in2);
+    g_assert_cmpstr(state_of(calls, 2), ==, "waiting");
+    done_ok = -1;
+    g_assert_true(ims_calls_swap(calls, FALSE, op_done, NULL, NULL));
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 200 "));
+    g_assert_nonnull(strstr(last_sent(), "Call-ID: in2@far\r\n"));
+    g_assert_cmpint(done_ok, ==, 1);
+    g_assert_cmpstr(state_of(calls, 1), ==, "held");
+    g_assert_cmpstr(state_of(calls, 2), ==, "active");
+    teardown(calls);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -520,5 +812,16 @@ int main(int argc, char **argv)
     g_test_add_func("/call/far-reinvite-while-held", test_far_reinvite_while_held);
     g_test_add_func("/call/reinvite-2xx-retransmission", test_reinvite_2xx_retransmission);
     g_test_add_func("/call/hold-fails-when-call-ends", test_hold_fails_when_call_ends);
+    g_test_add_func("/call/waiting", test_call_waiting);
+    g_test_add_func("/call/hold-and-answer", test_hold_and_answer);
+    g_test_add_func("/call/swap-active-and-held", test_swap_active_and_held);
+    g_test_add_func("/call/release-and-answer", test_release_and_answer);
+    g_test_add_func("/call/swap-hold-refused", test_swap_hold_refused);
+    g_test_add_func("/call/dial-holds-active-first", test_dial_holds_active_first);
+    g_test_add_func("/call/dial-hold-refused", test_dial_hold_refused);
+    g_test_add_func("/call/dial-hangup-before-invite", test_dial_hangup_before_invite);
+    g_test_add_func("/call/waiting-cancelled", test_waiting_cancelled);
+    g_test_add_func("/call/swap-hold-refused-keeps-held", test_swap_hold_refused_keeps_held);
+    g_test_add_func("/call/swap-held-and-waiting", test_swap_held_and_waiting);
     return g_test_run();
 }
