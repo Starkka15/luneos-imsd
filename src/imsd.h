@@ -378,12 +378,17 @@ typedef void (*ImsCallsFunc)(ImsCalls *calls, gpointer user_data);
 typedef void (*ImsCallsDoneFunc)(ImsCalls *calls, gboolean ok, gpointer user_data);
 typedef void (*ImsCallsDisconnectFunc)(ImsCalls *calls, guint id, ImsCallEnd why,
                                        gpointer user_data);
+/* the far end held (held TRUE) or resumed call id */
+typedef void (*ImsCallsRemoteHoldFunc)(ImsCalls *calls, guint id, gboolean held,
+                                       gpointer user_data);
 
 const char *ims_call_state_name(ImsCallState s);
 ImsCalls *ims_calls_new(ImsReg *reg, ImsCallsFunc changed,
                         ImsCallsDisconnectFunc disconnected, ImsCallsFunc ring,
                         gpointer user_data);
 void ims_calls_free(ImsCalls *calls);
+void ims_calls_set_remote_hold_handler(ImsCalls *calls, ImsCallsRemoteHoldFunc func,
+                                       gpointer user_data);
 guint ims_calls_dial(ImsCalls *calls, const char *number, GError **error);
 gboolean ims_calls_answer(ImsCalls *calls, guint id, GError **error);
 gboolean ims_calls_hangup(ImsCalls *calls, guint id, ImsCallHangup how, GError **error);

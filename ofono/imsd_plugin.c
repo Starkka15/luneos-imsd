@@ -46,7 +46,8 @@ static const char imsd_plugin_name[] = "imsd";
 typedef struct imsd_link {
     GDBusConnection *bus;
     guint watch;
-    guint sub_props, sub_calls_changed, sub_disc, sub_ring, sub_sms_in, sub_sms_report;
+    guint sub_props, sub_calls_changed, sub_disc, sub_ring, sub_remote_held, sub_sms_in,
+          sub_sms_report;
     gboolean present;
     gboolean registered;
     gboolean voice;
@@ -77,6 +78,8 @@ static void imsd_ims_changed(GObject *ims);
 static void imsd_call_changed(GObject *call);
 static void imsd_call_disconnected(GObject *call, guint id, BINDER_EXT_CALL_DISCONNECT_REASON r);
 static void imsd_call_ring(GObject *call);
+static void imsd_call_remote_held(GObject *call, const ImsdLink *link, guint id,
+                                  gboolean held);
 static void imsd_sms_incoming(GObject *sms, const guint8 *pdu, gsize len);
 static void imsd_sms_report(GObject *sms, const guint8 *pdu, gsize len, guint msg_ref);
 
@@ -296,6 +299,13 @@ static void imsd_signal(GDBusConnection *c, const char *sender, const char *path
     } else if (!strcmp(signal, "Ring")) {
         if (link->call)
             imsd_call_ring(link->call);
+    } else if (!strcmp(signal, "RemoteHeld")) {
+        guint id;
+        gboolean held;
+
+        g_variant_get(params, "(ub)", &id, &held);
+        if (link->call)
+            imsd_call_remote_held(link->call, link, id, held);
     } else if (!strcmp(signal, "IncomingSms") || !strcmp(signal, "StatusReport")) {
         guint token;
         GVariant *v = NULL;
@@ -397,6 +407,9 @@ static ImsdLink *imsd_link_new(void)
     link->sub_ring = g_dbus_connection_signal_subscribe(link->bus, IMSD_NAME,
         IMSD_CALLS, "Ring", IMSD_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
         imsd_signal, link, NULL);
+    link->sub_remote_held = g_dbus_connection_signal_subscribe(link->bus, IMSD_NAME,
+        IMSD_CALLS, "RemoteHeld", IMSD_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+        imsd_signal, link, NULL);
     link->watch = g_bus_watch_name_on_connection(link->bus, IMSD_NAME,
         G_BUS_NAME_WATCHER_FLAGS_NONE, imsd_appeared, imsd_vanished, link, NULL);
     return link;
@@ -410,6 +423,7 @@ static void imsd_link_free(ImsdLink *link)
         g_dbus_connection_signal_unsubscribe(link->bus, link->sub_calls_changed);
         g_dbus_connection_signal_unsubscribe(link->bus, link->sub_disc);
         g_dbus_connection_signal_unsubscribe(link->bus, link->sub_ring);
+        g_dbus_connection_signal_unsubscribe(link->bus, link->sub_remote_held);
         g_dbus_connection_signal_unsubscribe(link->bus, link->sub_sms_in);
         g_dbus_connection_signal_unsubscribe(link->bus, link->sub_sms_report);
         g_object_unref(link->bus);
@@ -570,6 +584,7 @@ enum {
     CALL_SIGNAL_CHANGED,
     CALL_SIGNAL_DISCONNECTED,
     CALL_SIGNAL_RING,
+    CALL_SIGNAL_SSN,
     CALL_SIGNAL_COUNT
 };
 static guint imsd_call_signals[CALL_SIGNAL_COUNT];
@@ -588,6 +603,34 @@ static void imsd_call_disconnected(GObject *call, guint id,
 static void imsd_call_ring(GObject *call)
 {
     g_signal_emit(call, imsd_call_signals[CALL_SIGNAL_RING], 0);
+}
+
+/* The far end held or resumed call id: a supplementary service
+ * notification, MT code 2 (held) or 3 (retrieved), which
+ * ofono-binder-plugin hands to ofono_voicecall_ssn_mt_notify() and oFono
+ * shows as the call's RemoteHeld. index is the call's id (the plugin
+ * passes call id 0 to oFono, which then applies it only while it has a
+ * single call). A call imsd no longer lists is not reported: with id 0
+ * oFono would put it on whatever call it has. */
+static void imsd_call_remote_held(GObject *call, const ImsdLink *link, guint id,
+                                  gboolean held)
+{
+    for (guint i = 0; i + 1 < link->calls->len; i++) {
+        const BinderExtCallInfo *ci = g_ptr_array_index(link->calls, i);
+        BinderExtCallSuppSvcNotify ssn = {
+            .mt = TRUE,
+            .code = held ? 2 : 3,      /* TS 27.007 +CSSU */
+            .index = (int)id,
+        };
+
+        if (ci->call_id != id)
+            continue;
+        ssn.type = ci->toa;
+        ssn.number = ci->number;
+        g_signal_emit(call, imsd_call_signals[CALL_SIGNAL_SSN], 0, &ssn);
+        return;
+    }
+    ofono_warn("imsd: remote hold of unknown call %u dropped", id);
 }
 
 typedef struct {
@@ -810,8 +853,7 @@ static gulong imsd_call_add_ring_handler(BinderExtCall *ext, BinderExtCallFunc h
 static gulong imsd_call_add_ssn_handler(BinderExtCall *ext,
     BinderExtCallSuppSvcNotifyFunc handler, void *user_data)
 {
-    (void)ext; (void)handler; (void)user_data;
-    return 0;                           /* never emitted */
+    return imsd_call_add_handler(ext, "imsd-call-ssn", G_CALLBACK(handler), user_data);
 }
 
 static void imsd_call_remove_handler(BinderExtCall *ext, gulong id)
@@ -877,6 +919,8 @@ static void imsd_call_class_init(ImsdCallClass *klass)
         G_TYPE_UINT, G_TYPE_INT);
     imsd_call_signals[CALL_SIGNAL_RING] = g_signal_new("imsd-call-ring", type,
         G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+    imsd_call_signals[CALL_SIGNAL_SSN] = g_signal_new("imsd-call-ssn", type,
+        G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_POINTER);
 }
 
 /* ============================================================== SMS */

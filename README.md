@@ -34,7 +34,7 @@ The registration is published on the system bus:
     org.webosports.Ims.Registration: State, AssociatedUris, Pcscf, Voice,
         Bearer ("iwlan" or "cellular")
     org.webosports.Ims.Calls: Dial, Answer, Hangup, SendTones, Hold, Swap,
-        Conference, GetCalls; CallsChanged, Disconnected, Ring
+        Conference, GetCalls; CallsChanged, Disconnected, Ring, RemoteHeld
     org.webosports.Ims.Sms: SendSms, AckSms; IncomingSms, StatusReport
 
 `ofono/` has the ofono-binder-plugin extension (`extPlugin = imsd`) that

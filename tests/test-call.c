@@ -441,6 +441,99 @@ static void test_hold_and_resume(void)
     teardown(calls);
 }
 
+/* ------------------------------------------------------- remote hold */
+
+static GString *remote_holds;      /* "<id>:held " / "<id>:resumed " */
+
+static void on_remote_hold(ImsCalls *calls, guint id, gboolean held, gpointer data)
+{
+    (void)calls;
+    g_assert_true(data == &remote_holds);
+    g_string_append_printf(remote_holds, "%u:%s ", id, held ? "held" : "resumed");
+}
+
+/* an UPDATE from the far end with an SDP offer, in the incoming call's dialog */
+static char *far_update(guint cseq, const char *dir)
+{
+    g_autofree char *body = sdp(30000, dir);
+
+    return g_strdup_printf(
+        "UPDATE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKup%u\r\n"
+        "From: <sip:+31611111111@ims.example.org>;tag=far\r\n"
+        "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in1@far\r\nCSeq: %u UPDATE\r\n"
+        "Contact: <sip:far@10.0.0.1:5060>\r\nContent-Type: application/sdp\r\n"
+        "Content-Length: %zu\r\n\r\n%s", cseq, cseq, strlen(body), body);
+}
+
+static void feed_free(char *msg)
+{
+    feed(msg);
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 200 "));
+    g_free(msg);
+}
+
+/* the far end's offers hold us (sendonly, inactive) and resume us
+ * (sendrecv, recvonly): each change is reported once, with the call */
+static void test_remote_hold_reported(void)
+{
+    ImsCalls *calls = setup();
+
+    remote_holds = g_string_new(NULL);
+    ims_calls_set_remote_hold_handler(calls, on_remote_hold, &remote_holds);
+    incoming_answered(calls);
+    g_assert_cmpstr(remote_holds->str, ==, "");
+    feed_free(far_reinvite(2, "sendonly"));
+    g_assert_cmpstr(remote_holds->str, ==, "1:held ");
+    feed_free(far_reinvite(3, "sendonly"));             /* no change */
+    g_assert_cmpstr(remote_holds->str, ==, "1:held ");
+    feed_free(far_reinvite(4, "sendrecv"));
+    g_assert_cmpstr(remote_holds->str, ==, "1:held 1:resumed ");
+    feed_free(far_reinvite(5, "inactive"));
+    feed_free(far_reinvite(6, "recvonly"));             /* resumed, holding us is over */
+    g_assert_cmpstr(remote_holds->str, ==, "1:held 1:resumed 1:held 1:resumed ");
+    feed_free(far_update(7, "sendonly"));
+    feed_free(far_update(8, "sendrecv"));
+    g_assert_cmpstr(remote_holds->str, ==,
+                    "1:held 1:resumed 1:held 1:resumed 1:held 1:resumed ");
+    /* at session level, as the sargo holds */
+    g_string_truncate(remote_holds, 0);
+    feed_free(session_reinvite(9, "sendonly"));
+    feed_free(session_reinvite(10, "sendrecv"));
+    g_assert_cmpstr(remote_holds->str, ==, "1:held 1:resumed ");
+    /* still active all along: the far end's hold is not ours */
+    g_assert_null(strstr(events->str, "state:held"));
+    teardown(calls);
+    g_string_free(remote_holds, TRUE);
+}
+
+/* our own hold, answered recvonly or inactive, is not the far end's */
+static void test_own_hold_not_remote(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *ok = NULL, *ok2 = NULL, *resume = NULL, *reinvite = NULL;
+    g_autofree char *far_recvonly = sdp(30000, "recvonly"), *far_inactive = sdp(30000, "inactive");
+
+    remote_holds = g_string_new(NULL);
+    ims_calls_set_remote_hold_handler(calls, on_remote_hold, &remote_holds);
+    incoming_answered(calls);
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, NULL, NULL, NULL));
+    reinvite = g_strdup(last_sent());
+    ok = response_to(reinvite, 200, "OK", far_recvonly);
+    feed(ok);
+    g_assert_nonnull(strstr(events->str, "state:held"));
+    g_assert_true(ims_calls_hold(calls, 1, FALSE, NULL, NULL, NULL));
+    resume = g_strdup(last_sent());
+    ok2 = response_to(resume, 200, "OK", far_inactive);
+    feed(ok2);
+    g_assert_cmpstr(remote_holds->str, ==, "");
+    /* the far end's own offer then holds us: that is reported */
+    feed_free(far_reinvite(9, "inactive"));
+    g_assert_cmpstr(remote_holds->str, ==, "1:held ");
+    teardown(calls);
+    g_string_free(remote_holds, TRUE);
+}
+
 /* the far end refuses the hold: the failure is ACKed in the re-INVITE's
  * transaction (same branch), the call stays active, the request fails */
 static void test_hold_refused(void)
@@ -1432,6 +1525,8 @@ int main(int argc, char **argv)
                     test_incoming_answer_reported_before_media);
     g_test_add_func("/call/remote-hold-answered-recvonly", test_remote_hold_answered_recvonly);
     g_test_add_func("/call/remote-hold-session-level", test_remote_hold_session_level);
+    g_test_add_func("/call/remote-hold-reported", test_remote_hold_reported);
+    g_test_add_func("/call/own-hold-not-remote", test_own_hold_not_remote);
     g_test_add_func("/call/hold-and-resume", test_hold_and_resume);
     g_test_add_func("/call/hold-refused", test_hold_refused);
     g_test_add_func("/call/hold-481-ends-call", test_hold_481_ends_call);

@@ -472,6 +472,94 @@ static void test_conference_needs_two_up(void)
     teardown(&f);
 }
 
+/* -------------------------------------------------------- remote hold */
+
+/* what ofono-binder-plugin's binder_voicecall_ext_supp_svc_notification()
+ * and oFono make of it: MT code 2/3 to ofono_voicecall_ssn_mt_notify()
+ * with call id 0, which voicecall_select() applies only while oFono has a
+ * single call */
+typedef struct {
+    GString *log;                       /* "<code>/<index>/<toa>/<number> " */
+    gboolean remote_held;               /* oFono's RemoteHeld, single call */
+} FakeSsn;
+
+static void ofono_ssn(BinderExtCall *ext, const BinderExtCallSuppSvcNotify *ssn,
+                      void *user_data)
+{
+    FakeSsn *o = user_data;
+    const BinderExtCallInfo *const *ci = binder_ext_call_get_calls(ext);
+    guint n = 0;
+
+    g_assert_true(ssn->mt);
+    g_string_append_printf(o->log, "%d/%d/%d/%s ", ssn->code, ssn->index,
+                           (int)ssn->type, ssn->number ? ssn->number : "-");
+    for (; *ci; ci++)
+        n++;
+    if (n == 1 && (ssn->code == 2 || ssn->code == 3))
+        o->remote_held = ssn->code == 2;
+}
+
+static void remote_held(ImsdLink *link, guint id, gboolean held)
+{
+    GVariant *p = g_variant_ref_sink(g_variant_new("(ub)", id, held));
+
+    imsd_signal(NULL, IMSD_NAME, IMSD_PATH, IMSD_CALLS, "RemoteHeld", p, link);
+    g_variant_unref(p);
+}
+
+/* imsd's RemoteHeld becomes MT 2 (held) / 3 (retrieved) for that call */
+static void test_remote_hold(void)
+{
+    Fixture f;
+    FakeSsn o = { g_string_new(NULL), FALSE };
+    BinderExtCall *call;
+    GVariant *v;
+    gulong h;
+
+    setup(&f);
+    v = g_variant_ref_sink(g_variant_new_parsed(
+        "[(uint32 1, 'active', false, '+31611111111', '', false)]"));
+    imsd_link_set_calls(f.link, v);
+    g_variant_unref(v);
+    remote_held(f.link, 1, TRUE);       /* no call object yet: nothing */
+    call = g_object_new(imsd_call_get_type(), NULL);
+    IMSD_CALL(call)->link = f.link;
+    f.link->call = G_OBJECT(call);
+    h = binder_ext_call_add_ssn_handler(call, ofono_ssn, &o);
+    g_assert_cmpuint(h, !=, 0);
+
+    remote_held(f.link, 1, TRUE);
+    g_assert_cmpstr(o.log->str, ==, "2/1/145/31611111111 ");
+    g_assert_true(o.remote_held);
+    remote_held(f.link, 1, FALSE);
+    g_assert_cmpstr(o.log->str, ==, "2/1/145/31611111111 3/1/145/31611111111 ");
+    g_assert_false(o.remote_held);
+    /* a call imsd does not list: dropped, oFono would apply it to call 1 */
+    remote_held(f.link, 7, TRUE);
+    g_assert_cmpstr(o.log->str, ==, "2/1/145/31611111111 3/1/145/31611111111 ");
+    g_assert_false(o.remote_held);
+
+    /* two calls: passed on with the right call in index, but oFono (call
+     * id 0) leaves RemoteHeld alone */
+    g_string_truncate(o.log, 0);
+    v = g_variant_ref_sink(g_variant_new_parsed(
+        "[(uint32 1, 'held', false, '+31611111111', '', false),"
+        " (uint32 2, 'active', false, '0612345678', '', false)]"));
+    imsd_link_set_calls(f.link, v);
+    g_variant_unref(v);
+    remote_held(f.link, 2, TRUE);
+    g_assert_cmpstr(o.log->str, ==, "2/2/129/0612345678 ");
+    g_assert_false(o.remote_held);
+
+    binder_ext_call_remove_handler(call, h);
+    remote_held(f.link, 2, FALSE);      /* no handler: nothing */
+    g_assert_cmpstr(o.log->str, ==, "2/2/129/0612345678 ");
+    f.link->call = NULL;
+    g_object_unref(call);
+    g_string_free(o.log, TRUE);
+    teardown(&f);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -489,5 +577,6 @@ int main(int argc, char **argv)
     g_test_add_func("/plugin/ims-flags", test_ims_flags);
     g_test_add_func("/plugin/conference-parties-stay-calls", test_conference_parties_stay_calls);
     g_test_add_func("/plugin/conference-needs-two-up", test_conference_needs_two_up);
+    g_test_add_func("/plugin/remote-hold", test_remote_hold);
     return g_test_run();
 }

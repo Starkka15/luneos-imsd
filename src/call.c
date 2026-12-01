@@ -11,7 +11,8 @@
  * Hold (TS 24.610 4.5.2): we hold our side with a re-INVITE whose SDP is
  * sendonly (inactive when the far end holds us too) and resume it with
  * sendrecv; the call's media runs only while it is active. A far end that
- * holds us is answered recvonly and the call stays active.
+ * holds us is answered recvonly and the call stays active; it is
+ * reported (remote_hold) when its offer holds or resumes us.
  *
  * Two calls at most: an INVITE while a call is up waits (180) until it is
  * answered with the active call held or ended; a dial while a call is
@@ -74,6 +75,7 @@ typedef struct {
     ImsMedia *media;
     ImsSdpMedia remote;
     gboolean media_on;
+    gboolean remote_held;            /* the far end holds us (its last offer) */
     char *media_key;                 /* what the running media was started for */
     guint64 sdp_id;
     guint sdp_ver;
@@ -113,6 +115,8 @@ struct _ImsCalls {
     ImsCallsDisconnectFunc disconnected;
     ImsCallsFunc ring;
     gpointer user_data;
+    ImsCallsRemoteHoldFunc remote_hold;
+    gpointer remote_hold_data;
     char *audiod_last;
     GString *dtmf_queue;
     guint dtmf_timer;
@@ -570,6 +574,23 @@ static gboolean take_sdp(Call *c, osip_message_t *msg)
     ims_sdp_media_clear(&c->remote);
     c->remote = m;
     return TRUE;
+}
+
+/* The far end's offer holds us (sendonly or inactive: it takes nothing
+ * from us) or resumes us (sendrecv or recvonly), TS 24.610 4.5.2.4.
+ * Only its offers say so: its answer to our own hold is not a hold. The
+ * focus's dialog is not a call anyone sees, so it is not reported. */
+static void remote_hold_changed(Call *c)
+{
+    ImsCalls *calls = c->calls;
+    gboolean held = !c->remote.send;
+
+    if (c->is_conf || held == c->remote_held)
+        return;
+    c->remote_held = held;
+    g_message("call %u: %s by the far end", c->id, held ? "held" : "resumed");
+    if (calls->remote_hold)
+        calls->remote_hold(calls, c->id, held, calls->remote_hold_data);
 }
 
 /* ---------------------------------------------------------- requests */
@@ -1623,6 +1644,8 @@ static void in_dialog(Call *c, osip_message_t *msg, ImsTpKind kind,
                 start_media(c);        /* the far end moved */
         }
         respond(calls, msg, 200, NULL, extra, answer, kind, peer, pport, lport);
+        if (answer)
+            remote_hold_changed(c);
         return;
     }
     respond(calls, msg, !strcmp(m, "OPTIONS") || !strcmp(m, "NOTIFY") ||
@@ -2223,6 +2246,13 @@ gboolean ims_calls_conference(ImsCalls *calls, ImsCallsDoneFunc done,
     calls->merge->user_data = user_data;
     merge_go(calls);
     return TRUE;
+}
+
+void ims_calls_set_remote_hold_handler(ImsCalls *calls, ImsCallsRemoteHoldFunc func,
+                                       gpointer user_data)
+{
+    calls->remote_hold = func;
+    calls->remote_hold_data = user_data;
 }
 
 void ims_calls_set_conference_factory(ImsCalls *calls, const char *uri)

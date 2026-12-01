@@ -48,6 +48,8 @@ static const char introspection[] =
     "    <signal name='Disconnected'><arg name='id' type='u'/>"
     "      <arg name='reason' type='s'/></signal>"
     "    <signal name='Ring'/>"
+    "    <signal name='RemoteHeld'><arg name='id' type='u'/>"
+    "      <arg name='held' type='b'/></signal>"
     "  </interface>"
     "  <interface name='" SMS_IFACE "'>"
     "    <method name='SendSms'><arg name='smsc' type='s' direction='in'/>"
@@ -229,6 +231,12 @@ static void call_ring(ImsCalls *calls, gpointer data)
 {
     (void)calls;
     emit_calls(data, "Ring", NULL);
+}
+
+static void call_remote_held(ImsCalls *calls, guint id, gboolean held, gpointer data)
+{
+    (void)calls;
+    emit_calls(data, "RemoteHeld", g_variant_new("(ub)", id, held));
 }
 
 /* ------------------------------------------------------------- SMS */
@@ -563,6 +571,7 @@ int main(int argc, char **argv)
         ims_audiod_init(NULL);
         d.calls = ims_calls_new(d.reg, calls_changed, call_disconnected, call_ring, &d);
         ims_calls_set_conference_factory(d.calls, factory);
+        ims_calls_set_remote_hold_handler(d.calls, call_remote_held, &d);
     }
     /* after the calls: it hands them what is not a MESSAGE */
     if (sms) {
