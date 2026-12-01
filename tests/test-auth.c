@@ -297,6 +297,25 @@ static void test_identities(void)
     g_assert_cmpstr(impi, ==, "204041234567890@ims.mnc004.mcc204.3gppnetwork.org");
     g_assert_cmpstr(impu, ==, "sip:204041234567890@ims.mnc004.mcc204.3gppnetwork.org");
     g_assert_cmpstr(urn, ==, "urn:gsma:imei:35671301-234567-0");
+    /* the conference factory: Vodafone NL's own, else TS 23.003 13.10 */
+    {
+        g_autofree char *vf = ims_conf_factory(&sim), *other = NULL, *three = NULL;
+        ImsSim kpn = sim, mnc3 = sim, us = sim;
+
+        g_assert_cmpstr(vf, ==, "sip:conference@conference.ims.mnc004.mcc204.3gppnetwork.org");
+        kpn.mnc = (char *)"08";
+        other = ims_conf_factory(&kpn);
+        g_assert_cmpstr(other, ==, "sip:mmtel@conf-factory.ims.mnc008.mcc204.3gppnetwork.org");
+        /* the same MNC digits in another country are not Vodafone NL */
+        us.mcc = (char *)"310";
+        mnc3.mcc = (char *)"310";
+        mnc3.mnc = (char *)"004";
+        g_free(other);
+        other = ims_conf_factory(&us);
+        three = ims_conf_factory(&mnc3);
+        g_assert_cmpstr(other, ==, "sip:mmtel@conf-factory.ims.mnc004.mcc310.3gppnetwork.org");
+        g_assert_cmpstr(three, ==, other);
+    }
     sim.imei = (char *)"35671";
     g_assert_null(ims_instance_urn(&sim));
 }

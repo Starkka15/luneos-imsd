@@ -108,7 +108,7 @@ struct _ImsCalls {
     GList *calls;
     Call *conf;                      /* the focus's dialog, while there is one */
     Merge *merge;                    /* a conference being made */
-    char *factory;                   /* NULL: TS 23.003 13.10 */
+    char *factory;                   /* NULL: the SIM's (ims_conf_factory) */
     ImsCallsFunc changed;
     ImsCallsDisconnectFunc disconnected;
     ImsCallsFunc ring;
@@ -2080,13 +2080,16 @@ gboolean ims_calls_swap(ImsCalls *calls, gboolean hangup_active,
 static gboolean merge_focus(ImsCalls *calls)
 {
     ImsReg *reg = calls->reg;
-    g_autofree char *factory = calls->factory ? g_strdup(calls->factory) :
-        g_strdup_printf("sip:mmtel@conf-factory.%s", ims_reg_domain(reg));
+    g_autofree char *factory = g_strdup(calls->factory ? calls->factory :
+                                        ims_reg_conf_factory(reg));
     g_autofree char *tag = ims_random_token(6), *cid = ims_random_token(12);
     g_autofree char *sdp = NULL, *route = NULL, *extra = NULL, *msg = NULL;
     GError *e = NULL;
-    Call *c = g_new0(Call, 1);
+    Call *c;
 
+    if (!factory)
+        return FALSE;                   /* no SIM read yet */
+    c = g_new0(Call, 1);
     c->calls = calls;
     c->id = free_id(calls);
     c->is_conf = TRUE;

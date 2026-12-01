@@ -47,6 +47,7 @@ struct _ImsReg {
     ImsSim *sim;
     int pcscf_idx;
     char *domain, *impi, *impu, *instance;
+    char *conf_factory;               /* the SIM's, ims_conf_factory() */
 
     ImsTransport *tp;
     guint16 port_uc, port_us;
@@ -154,6 +155,7 @@ static void teardown(ImsReg *reg)
     ims_sim_free(reg->sim);
     reg->sim = NULL;
     g_clear_pointer(&reg->domain, g_free);
+    g_clear_pointer(&reg->conf_factory, g_free);
     g_clear_pointer(&reg->impi, g_free);
     g_clear_pointer(&reg->impu, g_free);
     g_clear_pointer(&reg->instance, g_free);
@@ -805,6 +807,7 @@ void ims_reg_start(ImsReg *reg, const ImsEnv *env)
         return;
     }
     reg->domain = ims_home_domain(reg->sim);
+    reg->conf_factory = ims_conf_factory(reg->sim);
     reg->impi = ims_impi(reg->sim);
     reg->impu = ims_temp_impu(reg->sim);
     reg->instance = ims_instance_urn(reg->sim);
@@ -995,6 +998,11 @@ guint16 ims_reg_port_us(ImsReg *reg)
 const char *ims_reg_domain(ImsReg *reg)
 {
     return reg->domain;
+}
+
+const char *ims_reg_conf_factory(ImsReg *reg)
+{
+    return reg->conf_factory;
 }
 
 /* The Contact we registered, with the MMTel tag a call's Contact carries */

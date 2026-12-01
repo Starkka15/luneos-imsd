@@ -28,6 +28,7 @@ static guint media_stops;
 const char *ims_reg_vip(ImsReg *r) { (void)r; return "10.0.0.2"; }
 guint16 ims_reg_port_us(ImsReg *r) { (void)r; return 5060; }
 const char *ims_reg_domain(ImsReg *r) { (void)r; return "ims.example.org"; }
+const char *ims_reg_conf_factory(ImsReg *r) { (void)r; return "sip:conference@conference.ims.example.org"; }
 char *ims_reg_pani(ImsReg *r) { (void)r; return g_strdup("IEEE-802.11"); }
 const char *ims_reg_public_uri(ImsReg *r) { (void)r; return "sip:me@ims.example.org"; }
 char *ims_reg_contact(ImsReg *r) { (void)r; return g_strdup("<sip:me@10.0.0.2:5060>"); }
@@ -893,10 +894,10 @@ static void merged_with(ImsCalls *calls, const char *in2, const char *user2)
     g_assert_nonnull(strstr(last_sent(), "Call-ID: in2@far\r\n"));
     g_assert_nonnull(strstr(last_sent(), "a=sendonly\r\n"));
     answer_last_reinvite("recvonly");
-    /* then the INVITE to the conference factory (TS 23.003 13.10) */
+    /* then the INVITE to the SIM's conference factory (ims_reg_conf_factory) */
     invite = g_strdup(last_sent());
     g_assert_true(g_str_has_prefix(invite,
-                  "INVITE sip:mmtel@conf-factory.ims.example.org SIP/2.0\r\n"));
+                  "INVITE sip:conference@conference.ims.example.org SIP/2.0\r\n"));
     ok = invite_response(invite, 200, "OK", NULL, body);
     feed(ok);
     g_assert_nonnull(find_sent("ACK sip:far@10.0.0.1:5060 ", NULL));
@@ -1056,7 +1057,7 @@ static void test_conference_factory_refused(void)
     g_assert_true(ims_calls_conference(calls, op_done, NULL, NULL));
     answer_last_reinvite("recvonly");
     invite = g_strdup(last_sent());
-    g_assert_true(g_str_has_prefix(invite, "INVITE sip:mmtel@conf-factory."));
+    g_assert_true(g_str_has_prefix(invite, "INVITE sip:conference@conference."));
     /* Vodafone NL answers its default factory name so */
     fail = invite_response(invite, 502, "Bad DNS Request", NULL, NULL);
     feed(fail);
@@ -1085,13 +1086,26 @@ static void test_conference_freed_mid_merge(void)
     two_calls(calls);
     g_assert_true(ims_calls_conference(calls, NULL, NULL, NULL));
     answer_last_reinvite("recvonly");
-    g_assert_true(g_str_has_prefix(last_sent(), "INVITE sip:mmtel@conf-factory."));
+    g_assert_true(g_str_has_prefix(last_sent(), "INVITE sip:conference@conference."));
     before = sent->len;
     ims_calls_free(calls);
     for (guint i = before; i < sent->len; i++)
         g_assert_null(strstr(g_ptr_array_index(sent, i), "a=sendrecv\r\n"));
     g_ptr_array_free(sent, TRUE);
     g_string_free(events, TRUE);
+}
+
+/* --conference-factory wins over the SIM's */
+static void test_conference_factory_option(void)
+{
+    ImsCalls *calls = setup();
+
+    ims_calls_set_conference_factory(calls, "sip:conf@factory.example.net");
+    two_calls(calls);
+    g_assert_true(ims_calls_conference(calls, NULL, NULL, NULL));
+    answer_last_reinvite("recvonly");
+    g_assert_true(g_str_has_prefix(last_sent(), "INVITE sip:conf@factory.example.net SIP/2.0\r\n"));
+    teardown(calls);
 }
 
 /* both REFERs refused: the focus nobody joined goes, call 2 is resumed */
@@ -1226,7 +1240,7 @@ static char *focus_up_tel(ImsCalls *calls)
     g_assert_true(ims_calls_conference(calls, op_done, NULL, NULL));
     answer_last_reinvite("recvonly");
     invite = g_strdup(last_sent());
-    g_assert_true(g_str_has_prefix(invite, "INVITE sip:mmtel@conf-factory."));
+    g_assert_true(g_str_has_prefix(invite, "INVITE sip:conference@conference."));
     ok = invite_response(invite, 200, "OK", NULL, body);
     feed(ok);
     for (int i = 0; i < 2; i++) {
@@ -1393,6 +1407,7 @@ int main(int argc, char **argv)
     g_test_add_func("/call/conference-factory-refused", test_conference_factory_refused);
     g_test_add_func("/call/conference-refer-refused", test_conference_refer_refused);
     g_test_add_func("/call/conference-refers-refused", test_conference_refers_refused);
+    g_test_add_func("/call/conference-factory-option", test_conference_factory_option);
     g_test_add_func("/call/conference-freed-mid-merge", test_conference_freed_mid_merge);
     g_test_add_func("/call/conference-refer-tel-party", test_conference_refer_tel_party);
     g_test_add_func("/call/conference-subscribe-in-dialog", test_conference_subscribe_in_dialog);

@@ -133,6 +133,9 @@ void ims_sim_aka(GDBusConnection *bus, const ImsSim *sim,
 
 /* Identities derived from the USIM (TS 23.003 13.3, 13.4B) */
 char *ims_home_domain(const ImsSim *sim);
+/* the conference factory URI for the SIM's home network: a known one, else
+ * TS 23.003 13.10's sip:mmtel@conf-factory.<home domain> */
+char *ims_conf_factory(const ImsSim *sim);
 char *ims_impi(const ImsSim *sim);
 char *ims_temp_impu(const ImsSim *sim);
 char *ims_instance_urn(const ImsSim *sim);  /* NULL without an IMEI */
@@ -286,6 +289,8 @@ gboolean ims_reg_reply(ImsReg *reg, ImsTpKind kind, const char *peer,
 const char *ims_reg_vip(ImsReg *reg);
 guint16 ims_reg_port_us(ImsReg *reg);
 const char *ims_reg_domain(ImsReg *reg);
+/* the SIM's conference factory (ims_conf_factory), once the SIM is read */
+const char *ims_reg_conf_factory(ImsReg *reg);
 char *ims_reg_contact(ImsReg *reg);
 const char *ims_reg_public_uri(ImsReg *reg);
 char *ims_reg_route(ImsReg *reg);

@@ -27,6 +27,28 @@ char *ims_home_domain(const ImsSim *sim)
     return g_strdup_printf("ims.mnc%s.mcc%s.3gppnetwork.org", m, sim->mcc);
 }
 
+/* Conference factories that are not the default, by home network. The
+ * default (TS 23.003 13.10) is sip:mmtel@conf-factory.<home domain>. */
+static const struct {
+    const char *mcc, *mnc;              /* the MNC with three digits */
+    const char *uri;
+} conf_factories[] = {
+    /* Vodafone NL: from its Qualcomm MBN; the default name does not
+     * resolve there (502 Bad DNS Request) */
+    { "204", "004", "sip:conference@conference.ims.mnc004.mcc204.3gppnetwork.org" },
+};
+
+char *ims_conf_factory(const ImsSim *sim)
+{
+    g_autofree char *m = mnc3(sim), *domain = NULL;
+
+    for (gsize i = 0; i < G_N_ELEMENTS(conf_factories); i++)
+        if (!strcmp(sim->mcc, conf_factories[i].mcc) && !strcmp(m, conf_factories[i].mnc))
+            return g_strdup(conf_factories[i].uri);
+    domain = ims_home_domain(sim);
+    return g_strdup_printf("sip:mmtel@conf-factory.%s", domain);
+}
+
 char *ims_impi(const ImsSim *sim)
 {
     g_autofree char *d = ims_home_domain(sim);
