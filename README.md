@@ -2,8 +2,8 @@
 
 IMS client for LuneOS phones whose modem does no IMS itself (for example
 the Samsung Galaxy A3 2015). It rides on the VoWiFi ePDG tunnel that
-`luneos-vowifi` brings up with strongSwan, and does the IMS side on the
-host:
+`luneos-vowifi` brings up with strongSwan, or (with `--lte`) on the LTE
+IMS PDN through oFono, and does the IMS side on the host:
 
 - IMS-AKA on the USIM through oFono (`SimAuthentication.UmtsAuthenticate`),
   including the AUTS resynchronisation (RFC 3310)
@@ -12,11 +12,28 @@ host:
 - registration, refresh before expiry, de-registration on stop
   (TS 24.229 5.1.1), with a back-off and a stop after two rejections so a
   misconfiguration cannot get the SIM barred
+- voice calls (`--voice`): dial, answer, hang up, DTMF, AMR-WB/AMR media,
+  hold and resume, a waiting call, swapping between two calls, and
+  conference calls (TS 24.147 / RFC 4579) with a party dropped on its own
+- SMS over IP (`--sms`, TS 24.341): sending with the service centre's
+  RP-ACK, receiving with our RP-ACK, and status reports
+- the LTE IMS PDN (`--lte`): the modem's "ims" context activated through
+  oFono, its interface set up by imsd, the P-CSCF from `--pcscf`;
+  registration over the ePDG or LTE (`--prefer-lte`), registering anew
+  when the one in use goes
 
 The registration is published on the system bus:
 
     org.webosports.Ims  /org/webosports/Ims
-    org.webosports.Ims.Registration: State, AssociatedUris, Pcscf
+    org.webosports.Ims.Registration: State, AssociatedUris, Pcscf, Voice,
+        Bearer ("iwlan" or "cellular")
+    org.webosports.Ims.Calls: Dial, Answer, Hangup, SendTones, Hold, Swap,
+        Conference, GetCalls; CallsChanged, Disconnected, Ring
+    org.webosports.Ims.Sms: SendSms, AckSms; IncomingSms, StatusReport
+
+`ofono/` has the ofono-binder-plugin extension (`extPlugin = imsd`) that
+shows imsd's registration (with its technology), calls and SMS to oFono
+as the modem's own IMS.
 
 The tunnel is described by `/run/luneos-vowifi/ims.env`, written by the
 `luneos-vowifi` updown hook (inner address, P-CSCFs, ePDG, tunnel reqid).
@@ -29,10 +46,15 @@ Needs GLib 2.66+ and libosip2.
 
 ## Status
 
-Registration works on Vodafone NL over Wi-Fi. Voice calls (INVITE,
-AMR-WB/AMR media) and an oFono plugin for the phone app are in progress;
-until then the REGISTER does not advertise voice or SMS, so the network
-keeps those on the circuit-switched side.
+Registration and voice calls work on Vodafone NL over Wi-Fi. Hold, swap,
+conference calls, SMS over IP and the LTE IMS PDN are unit-tested but not
+yet tried on a network. Over LTE, imsd needs an IPv4 address on the IMS
+PDN (its SIP, IPsec and media are IPv4 only), and a P-CSCF from
+`--pcscf`: oFono keeps the P-CSCFs the modem reports but does not publish
+them. Calls do not survive a switch between Wi-Fi and LTE yet.
+
+Without `--voice` or `--sms` the REGISTER does not advertise them, so the
+network keeps them on the circuit-switched side.
 
 ## License
 
