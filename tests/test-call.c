@@ -878,7 +878,7 @@ static void bye_dialog(const char *call_id, const char *from)
 static void merged_with(ImsCalls *calls, const char *in2, const char *user2)
 {
     g_autofree char *invite = NULL, *ok = NULL, *body = sdp(32000, "sendrecv");
-    g_autofree char *r1 = NULL, *r2 = NULL, *a1 = NULL, *a2 = NULL;
+    g_autofree char *r1 = NULL, *r2 = NULL, *a1 = NULL, *a2 = NULL, *sub_ok = NULL;
     const char *m;
 
     g_autofree char *refer2 = g_strdup_printf("Refer-To: <sip:%s@ims.example.org?Replaces=in2%%40far%%3Bto-tag%%3Dfar2%%3Bfrom-tag%%3D",
@@ -900,21 +900,27 @@ static void merged_with(ImsCalls *calls, const char *in2, const char *user2)
     ok = invite_response(invite, 200, "OK", NULL, body);
     feed(ok);
     g_assert_nonnull(find_sent("ACK sip:far@10.0.0.1:5060 ", NULL));
-    m = find_sent("SUBSCRIBE sip:far@10.0.0.1:5060 ", "\r\nEvent: conference\r\n");
-    g_assert_nonnull(m);
-    /* a REFER per call, replacing its dialog as the far end sees it */
+    /* a REFER per call, replacing its dialog as the far end sees it, one at
+     * a time: the second once the first is answered, then the SUBSCRIBE */
     r1 = g_strdup(find_sent("REFER sip:far@10.0.0.1:5060 ",
                             "Refer-To: <sip:+31611111111@ims.example.org?Replaces=in1%40far%3Bto-tag%3Dfar%3Bfrom-tag%3D"));
-    r2 = g_strdup(find_sent("REFER sip:far@10.0.0.1:5060 ", refer2));
     g_assert_nonnull(r1);
-    g_assert_nonnull(r2);
+    g_assert_null(find_sent("REFER sip:far@10.0.0.1:5060 ", refer2));
+    g_assert_null(find_sent("SUBSCRIBE ", NULL));
     g_assert_cmpint(done_ok, ==, -1);
     a1 = response_to(r1, 202, "Accepted", NULL);
     feed(a1);
     g_assert_cmpint(done_ok, ==, -1);
+    r2 = g_strdup(find_sent("REFER sip:far@10.0.0.1:5060 ", refer2));
+    g_assert_nonnull(r2);
+    g_assert_null(find_sent("SUBSCRIBE ", NULL));
     a2 = response_to(r2, 202, "Accepted", NULL);
     feed(a2);
     g_assert_cmpint(done_ok, ==, 1);
+    m = find_sent("SUBSCRIBE sip:far@10.0.0.1:5060 ", "\r\nEvent: conference\r\n");
+    g_assert_nonnull(m);
+    sub_ok = response_to(m, 200, "OK", NULL);
+    feed(sub_ok);
     /* the network ends the old dialogs: the calls stay, as parties */
     bye_dialog("in1@far", "<sip:+31611111111@ims.example.org>;tag=far");
     bye_dialog("in2@far", from2);
@@ -1103,10 +1109,10 @@ static void test_conference_refers_refused(void)
     ok = invite_response(invite, 200, "OK", NULL, body);
     feed(ok);
     r1 = g_strdup(find_sent("REFER ", "Replaces=in1%40far"));
-    r2 = g_strdup(find_sent("REFER ", "Replaces=in2%40far"));
     f1 = response_to(r1, 403, "Forbidden", NULL);
-    f2 = response_to(r2, 403, "Forbidden", NULL);
     feed(f1);
+    r2 = g_strdup(find_sent("REFER ", "Replaces=in2%40far"));
+    f2 = response_to(r2, 403, "Forbidden", NULL);
     feed(f2);
     g_assert_cmpint(done_ok, ==, 0);
     g_assert_nonnull(find_sent("BYE sip:far@10.0.0.1:5060 ", NULL));
@@ -1134,10 +1140,10 @@ static void test_conference_refer_refused(void)
     ok = invite_response(invite, 200, "OK", NULL, body);
     feed(ok);
     r1 = g_strdup(find_sent("REFER ", "Replaces=in1%40far"));
-    r2 = g_strdup(find_sent("REFER ", "Replaces=in2%40far"));
     a1 = response_to(r1, 202, "Accepted", NULL);
-    f2 = response_to(r2, 403, "Forbidden", NULL);
     feed(a1);
+    r2 = g_strdup(find_sent("REFER ", "Replaces=in2%40far"));
+    f2 = response_to(r2, 403, "Forbidden", NULL);
     feed(f2);
     g_assert_cmpint(done_ok, ==, 0);
     g_assert_true(mpty_of(calls, 1));
@@ -1200,8 +1206,9 @@ static char *opt_header(const char *msg, const char *name)
     return strstr(msg, key) ? sent_header(msg, name) : NULL;
 }
 
-/* up to the focus answering, call 2 from tel:+31622222222; the factory
- * INVITE is returned */
+/* up to the focus answering and taking both REFERs (one at a time), call
+ * 2 from tel:+31622222222; the SUBSCRIBE is left out; the factory INVITE
+ * is returned */
 static char *focus_up_tel(ImsCalls *calls)
 {
     g_autofree char *offer = sdp(31000, "sendrecv"), *body = sdp(32000, "sendrecv");
@@ -1222,6 +1229,13 @@ static char *focus_up_tel(ImsCalls *calls)
     g_assert_true(g_str_has_prefix(invite, "INVITE sip:mmtel@conf-factory."));
     ok = invite_response(invite, 200, "OK", NULL, body);
     feed(ok);
+    for (int i = 0; i < 2; i++) {
+        g_autofree char *a = response_to(last_sent(), 202, "Accepted", NULL);
+
+        g_assert_true(g_str_has_prefix(last_sent(), "REFER "));
+        feed(a);
+    }
+    g_assert_true(g_str_has_prefix(last_sent(), "SUBSCRIBE "));
     return invite;
 }
 
@@ -1275,8 +1289,9 @@ static void test_conference_subscribe_in_dialog(void)
     g_assert_cmpstr(to, ==, refer_to);
     g_assert_nonnull(strstr(to, ";tag="));
     g_assert_cmpstr(route, ==, refer_route);
-    g_assert_cmpstr(cseq, ==, "2 SUBSCRIBE");
-    g_assert_cmpstr(refer_cseq, !=, "2 REFER");
+    /* after the REFERs (CSeq 2 and 3), not alongside them */
+    g_assert_cmpstr(refer_cseq, ==, "3 REFER");
+    g_assert_cmpstr(cseq, ==, "4 SUBSCRIBE");
     g_assert_nonnull(strstr(sub, "\r\nExpires: 3600\r\n"));
     g_assert_nonnull(strstr(sub, "\r\nEvent: conference\r\n"));
     /* the focus grants 4 s: the refresh comes halfway, well before the end
@@ -1295,6 +1310,35 @@ static void test_conference_subscribe_in_dialog(void)
     g_assert_true(g_str_has_prefix(last_sent(), "SUBSCRIBE "));
     cseq2 = sent_header(last_sent(), "CSeq");
     g_assert_cmpuint(strtoul(cseq2, NULL, 10), >, strtoul(refer_cseq, NULL, 10));
+    teardown(calls);
+}
+
+/* a REFER the focus never answers: after Timer F the next goes, and the
+ * merge fails as if it was refused (FOCUS_TIMER_F_S is 1 s here) */
+static void test_conference_refer_unanswered(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = NULL, *ok = NULL, *r2 = NULL, *a2 = NULL;
+    g_autofree char *body = sdp(32000, "sendrecv");
+    guint n;
+
+    two_calls(calls);
+    done_ok = -1;
+    g_assert_true(ims_calls_conference(calls, op_done, NULL, NULL));
+    answer_last_reinvite("recvonly");
+    invite = g_strdup(last_sent());
+    ok = invite_response(invite, 200, "OK", NULL, body);
+    feed(ok);
+    g_assert_nonnull(find_sent("REFER ", "Replaces=in1%40far"));
+    n = sent->len;
+    run_until_sent(n, 4);
+    r2 = g_strdup(find_sent("REFER ", "Replaces=in2%40far"));
+    g_assert_nonnull(r2);
+    a2 = response_to(r2, 202, "Accepted", NULL);
+    feed(a2);
+    g_assert_cmpint(done_ok, ==, 0);
+    g_assert_false(mpty_of(calls, 1));
+    g_assert_true(mpty_of(calls, 2));
     teardown(calls);
 }
 
@@ -1353,6 +1397,7 @@ int main(int argc, char **argv)
     g_test_add_func("/call/conference-refer-tel-party", test_conference_refer_tel_party);
     g_test_add_func("/call/conference-subscribe-in-dialog", test_conference_subscribe_in_dialog);
     g_test_add_func("/call/conference-subscribe-refused", test_conference_subscribe_refused);
+    g_test_add_func("/call/conference-refer-unanswered", test_conference_refer_unanswered);
     g_test_add_func("/call/conference-needs-two", test_conference_needs_two);
     g_test_add_func("/call/conference-party-by-asserted-number",
                     test_conference_party_by_asserted_number);

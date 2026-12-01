@@ -95,6 +95,10 @@ typedef struct {
     char *party_uri;                 /* a party: the far end, for the REFER */
     gboolean subscribed;             /* the focus: conference-info asked for */
     guint sub_timer;                 /* the focus: the subscription's refresh */
+    GQueue focus_q;                  /* the focus: REFERs, SUBSCRIBEs waiting */
+    guint32 focus_cseq;              /* the focus: the one out, 0: none */
+    gboolean focus_refer;            /* ... and it is a REFER */
+    guint focus_timer;               /* ... its Timer F */
 } Call;
 
 typedef struct _Merge Merge;
@@ -425,6 +429,22 @@ static void op_finish(Call *c, gboolean ok)
         done(c->calls, ok, data);
 }
 
+/* a REFER or SUBSCRIBE waiting for the focus's previous one */
+typedef struct {
+    char *method;
+    char *extra;
+    guint party;                       /* a REFER that brings a call in, else 0 */
+} FocusReq;
+
+static void focus_req_free(gpointer p)
+{
+    FocusReq *r = p;
+
+    g_free(r->method);
+    g_free(r->extra);
+    g_free(r);
+}
+
 static void call_free(Call *c)
 {
     op_finish(c, FALSE);
@@ -449,6 +469,9 @@ static void call_free(Call *c)
     g_free(c->party_uri);
     if (c->sub_timer)
         g_source_remove(c->sub_timer);
+    if (c->focus_timer)
+        g_source_remove(c->focus_timer);
+    g_queue_clear_full(&c->focus_q, focus_req_free);
     g_free(c);
 }
 
@@ -867,6 +890,108 @@ static char *refer_uri(ImsCalls *calls, const char *na)
     return g_strdup_printf("sip:%s@%s;user=phone", number, ims_reg_domain(calls->reg));
 }
 
+/* Requests inside the focus dialog go one at a time: the next only once the
+ * focus has answered the one before (or Timer F, 64*T1, ran out). Vodafone
+ * NL answers a SUBSCRIBE sent while REFERs are out 500 "Invalid CSeq
+ * number". The BYE and re-INVITEs do not wait. */
+#ifndef FOCUS_TIMER_F_S                /* the tests shorten it */
+#define FOCUS_TIMER_F_S 32
+#endif
+
+static void focus_next(ImsCalls *calls, guint conf_id);
+static void refer_answered(Call *conf, guint32 cseq, int code);
+
+static gboolean focus_timeout(gpointer data)
+{
+    Call *conf = data;
+    ImsCalls *calls = conf->calls;
+    guint id = conf->id;
+    guint32 cseq = conf->focus_cseq;
+    gboolean refer = conf->focus_refer;
+
+    conf->focus_timer = 0;
+    conf->focus_cseq = 0;
+    g_message("conference: no answer to CSeq %u from the focus", cseq);
+    if (refer)
+        refer_answered(conf, cseq, 408);    /* may end the focus */
+    focus_next(calls, id);
+    return G_SOURCE_REMOVE;
+}
+
+/* send r now; FALSE if it could not be */
+static gboolean focus_send(Call *conf, FocusReq *r)
+{
+    Call *p = r->party ? find_id(conf->calls, r->party) : NULL;
+
+    if (r->party && !p)
+        return FALSE;                   /* gone while it waited */
+    if (!send_in_dialog(conf, r->method, r->extra, NULL))
+        return FALSE;
+    conf->focus_cseq = conf->local_cseq;
+    conf->focus_refer = !strcmp(r->method, "REFER");
+    conf->focus_timer = g_timeout_add_seconds(FOCUS_TIMER_F_S, focus_timeout, conf);
+    if (p)
+        p->refer_cseq = conf->local_cseq;
+    return TRUE;
+}
+
+/* send what waits, while the focus has nothing out; a REFER that cannot go
+ * fails as a refused one would */
+static void focus_next(ImsCalls *calls, guint conf_id)
+{
+    Call *conf;
+    FocusReq *r;
+
+    while ((conf = find_id(calls, conf_id)) && conf->is_conf && !conf->focus_cseq &&
+           (r = g_queue_pop_head(&conf->focus_q))) {
+        if (!focus_send(conf, r) && r->party) {
+            Call *p = find_id(calls, r->party);
+            Merge *m = calls->merge;
+
+            if (p)
+                p->refer_cseq = 0;
+            if (m) {
+                m->failed = TRUE;
+                if (m->pending && !--m->pending)
+                    merge_finish(calls, FALSE);   /* may end the focus */
+            }
+        }
+        focus_req_free(r);
+    }
+}
+
+/* the focus answered the request that was out */
+static void focus_answered(Call *conf, guint32 cseq)
+{
+    if (!conf->focus_cseq || cseq != conf->focus_cseq)
+        return;
+    conf->focus_cseq = 0;
+    if (conf->focus_timer) {
+        g_source_remove(conf->focus_timer);
+        conf->focus_timer = 0;
+    }
+}
+
+/* a REFER or SUBSCRIBE to the focus, now or once it is free; FALSE only if
+ * it was to go now and could not */
+static gboolean focus_request(Call *conf, const char *method, const char *extra,
+                              guint party)
+{
+    FocusReq *r = g_new0(FocusReq, 1);
+
+    r->method = g_strdup(method);
+    r->extra = g_strdup(extra);
+    r->party = party;
+    if (!conf->focus_cseq && g_queue_is_empty(&conf->focus_q)) {
+        gboolean ok = focus_send(conf, r);
+
+        focus_req_free(r);
+        return ok;
+    }
+    g_queue_push_tail(&conf->focus_q, r);
+    return TRUE;
+}
+
 /* REFER the call into the focus, replacing its own dialog (RFC 4579 5.4,
  * RFC 3891): Replaces carries the dialog as the far end sees it */
 static gboolean merge_refer(ImsCalls *calls, Call *p)
@@ -888,9 +1013,8 @@ static gboolean merge_refer(ImsCalls *calls, Call *p)
     uri_escape(rt, replaces);
     g_string_append_printf(rt, ">\r\nReferred-By: <%s>\r\n", ims_reg_public_uri(calls->reg));
     extra = g_string_free(rt, FALSE);
-    if (!send_in_dialog(conf, "REFER", extra, NULL))
+    if (!focus_request(conf, "REFER", extra, p->id))
         return FALSE;
-    p->refer_cseq = conf->local_cseq;
     calls->merge->pending++;
     g_message("conference: REFER call %u", p->id);
     return TRUE;
@@ -902,9 +1026,9 @@ static gboolean merge_refer(ImsCalls *calls, Call *p)
  * refuses one out of it (403; its MBN has confEvtSubOutOfDialog=0) */
 static void conf_subscribe(Call *conf)
 {
-    if (send_in_dialog(conf, "SUBSCRIBE", "Event: conference\r\n"
+    if (focus_request(conf, "SUBSCRIBE", "Event: conference\r\n"
                        "Accept: application/conference-info+xml\r\n"
-                       "Expires: " G_STRINGIFY(CONF_SUB_EXPIRES) "\r\n", NULL))
+                       "Expires: " G_STRINGIFY(CONF_SUB_EXPIRES) "\r\n", 0))
         conf->subscribed = TRUE;
 }
 
@@ -945,26 +1069,27 @@ static void conf_up(Call *conf)
 {
     ImsCalls *calls = conf->calls;
     Merge *m = calls->merge;
+    guint id = conf->id;
 
-    conf_subscribe(conf);
-    if (!m)
-        return;
-    for (guint i = 0; i < m->ids->len; i++) {
+    /* the REFERs first, the merge is what the user waits for; the
+     * SUBSCRIBE after them, one at a time (focus_request) */
+    for (guint i = 0; m && i < m->ids->len; i++) {
         Call *p = find_id(calls, g_array_index(m->ids, guint, i));
 
         if (!p || !merge_refer(calls, p))
             m->failed = TRUE;
     }
-    if (!m->pending)
-        merge_finish(calls, FALSE);
+    if (m && !m->pending)
+        merge_finish(calls, FALSE);     /* may end the focus */
+    conf = find_id(calls, id);
+    if (conf)
+        conf_subscribe(conf);
 }
 
 /* the focus's answer to a REFER */
-static void refer_response(Call *conf, osip_message_t *msg)
+static void refer_answered(Call *conf, guint32 cseq, int code)
 {
     ImsCalls *calls = conf->calls;
-    guint32 cseq = (guint32)strtoul(msg->cseq->number, NULL, 10);
-    int code = msg->status_code;
     Merge *m = calls->merge;
     Call *p = NULL;
 
@@ -1521,12 +1646,18 @@ void ims_calls_sip(ImsReg *reg, void *message, ImsTpKind kind, const char *peer,
     if (MSG_IS_RESPONSE(msg)) {
         if (!c)
             return;
-        if (c->is_conf && !g_strcmp0(msg->cseq->method, "REFER")) {
-            refer_response(c, msg);
-            return;
-        }
-        if (c->is_conf && !g_strcmp0(msg->cseq->method, "SUBSCRIBE")) {
-            conf_sub_response(c, msg);
+        if (c->is_conf && (!g_strcmp0(msg->cseq->method, "REFER") ||
+                           !g_strcmp0(msg->cseq->method, "SUBSCRIBE"))) {
+            guint32 cseq = (guint32)strtoul(msg->cseq->number, NULL, 10);
+            guint id = c->id;
+
+            if (msg->status_code >= 200)
+                focus_answered(c, cseq);
+            if (!g_strcmp0(msg->cseq->method, "REFER"))
+                refer_answered(c, cseq, msg->status_code);     /* may end the focus */
+            else
+                conf_sub_response(c, msg);
+            focus_next(calls, id);
             return;
         }
         if (!g_strcmp0(msg->cseq->method, "INVITE") &&
@@ -1797,7 +1928,7 @@ gboolean ims_calls_hangup(ImsCalls *calls, guint id, ImsCallHangup how, GError *
                                                      c->party_uri,
                                                      ims_reg_public_uri(calls->reg));
 
-            send_in_dialog(calls->conf, "REFER", extra, NULL);
+            focus_request(calls->conf, "REFER", extra, 0);
             end_call(c, IMS_CALL_END_LOCAL);
         } else {
             Call *conf = calls->conf;
