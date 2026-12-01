@@ -514,6 +514,8 @@ static void test_sms_receive(void)
     g_assert_cmpuint(sent->len, ==, 2);
     head = sent_head(1);
     g_assert_true(g_str_has_prefix(head, "MESSAGE tel:+31654000000 SIP/2.0\r\n"));
+    /* names the MESSAGE it answers (TS 24.341 5.3.2.5) */
+    g_assert_nonnull(strstr(head, "\r\nIn-Reply-To: sc1@net\r\n"));
     body = sent_body(1);
     b = g_bytes_get_data(body, &blen);
     g_assert_cmpmem(b, blen, rp_ack, sizeof(rp_ack));
@@ -538,6 +540,7 @@ static void test_sms_receive_refused(void)
     head = sent_head(1);
     g_assert_true(g_str_has_prefix(head,
                   "MESSAGE sip:+31654000000@ims.example.org SIP/2.0\r\n"));
+    g_assert_nonnull(strstr(head, "\r\nIn-Reply-To: sc1@net\r\n"));
     body = sent_body(1);
     b = g_bytes_get_data(body, &blen);
     g_assert_cmpmem(b, blen, rp_err, sizeof(rp_err));

@@ -44,6 +44,7 @@ typedef struct {
     guint token;
     guint8 rp_mr;
     char *sc_uri;                     /* where the RP-ACK goes */
+    char *call_id;                    /* of its MESSAGE: our answer's In-Reply-To */
 } Incoming;
 
 struct _ImsSms {
@@ -107,7 +108,7 @@ static char *uri_of(const char *na)
 /* ------------------------------------------------------------ sending */
 
 static char *build_message(ImsSms *sms, const char *ruri, const char *call_id,
-                           GBytes *body, gsize *len)
+                           const char *in_reply_to, GBytes *body, gsize *len)
 {
     ImsReg *reg = sms->reg;
     g_autofree char *branch = ims_random_token(8), *tag = ims_random_token(6);
@@ -131,6 +132,10 @@ static char *build_message(ImsSms *sms, const char *ruri, const char *call_id,
 
         g_string_append_printf(m, "P-Access-Network-Info: %s\r\n", pani);
     }
+    /* TS 24.341 5.3.2.5: an RP-ACK/RP-ERROR names the MESSAGE it answers;
+     * without it the SC takes it as a new transfer (RP-Cause 98) */
+    if (in_reply_to)
+        g_string_append_printf(m, "In-Reply-To: %s\r\n", in_reply_to);
     g_string_append(m, "Request-Disposition: no-fork\r\n");
     g_string_append(m, sec);
     g_string_append(m, "User-Agent: luneos-imsd/" IMSD_VERSION "\r\n");
@@ -141,13 +146,13 @@ static char *build_message(ImsSms *sms, const char *ruri, const char *call_id,
     return g_string_free(m, FALSE);
 }
 
-static gboolean send_message(ImsSms *sms, const char *ruri, GBytes *body,
-                             char **call_id_out, GError **error)
+static gboolean send_message(ImsSms *sms, const char *ruri, const char *in_reply_to,
+                             GBytes *body, char **call_id_out, GError **error)
 {
     g_autofree char *cid = ims_random_token(12);
     g_autofree char *call_id = g_strdup_printf("%s@%s", cid, ims_reg_vip(sms->reg));
     gsize len = 0;
-    g_autofree char *msg = build_message(sms, ruri, call_id, body, &len);
+    g_autofree char *msg = build_message(sms, ruri, call_id, in_reply_to, body, &len);
 
     if (!ims_reg_send_len(sms->reg, msg, len, error))
         return FALSE;
@@ -225,7 +230,7 @@ gboolean ims_sms_send(ImsSms *sms, const char *smsc, const guint8 *tpdu, gsize l
     o->tp_mr = submit[1];
     o->done = done;
     o->user_data = user_data;
-    if (!send_message(sms, ruri, rp, &o->call_id, error)) {
+    if (!send_message(sms, ruri, NULL, rp, &o->call_id, error)) {
         out_free(o);
         return FALSE;
     }
@@ -335,6 +340,7 @@ static void got_rp_data(ImsSms *sms, osip_message_t *msg, ImsRp *rp)
     in->token = sms->last_token;
     in->rp_mr = rp->mr;
     in->sc_uri = uri_of(pai);
+    in->call_id = call_id_of(msg);
     sms->in = g_list_append(sms->in, in);
     g_message("sms: %s in, RP-MR %u, token %u", report ? "status report" : "message",
               rp->mr, in->token);
@@ -438,10 +444,11 @@ gboolean ims_sms_ack(ImsSms *sms, guint token, gboolean ok, GError **error)
     }
     sms->in = g_list_remove(sms->in, in);
     rp = ok ? ims_rp_ack_ms(in->rp_mr) : ims_rp_error_ms(in->rp_mr, RP_CAUSE_MEMORY_EXCEEDED);
-    sent = in->sc_uri && send_message(sms, in->sc_uri, rp, NULL, error);
+    sent = in->sc_uri && send_message(sms, in->sc_uri, in->call_id, rp, NULL, error);
     if (!in->sc_uri)
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "no SC to answer");
     g_free(in->sc_uri);
+    g_free(in->call_id);
     g_free(in);
     return sent;
 }
@@ -488,6 +495,7 @@ void ims_sms_drop_all(ImsSms *sms)
 
         sms->in = g_list_delete_link(sms->in, sms->in);
         g_free(in->sc_uri);
+        g_free(in->call_id);
         g_free(in);
     }
 }
