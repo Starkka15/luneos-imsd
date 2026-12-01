@@ -310,7 +310,7 @@ static void imsd_appeared(GDBusConnection *c, const char *name, const char *owne
     ImsdLink *link = data;
 
     (void)name; (void)owner;
-    DBG("luneos-imsd is up");
+    DBG("%s", "luneos-imsd is up");
     link->present = TRUE;
     g_dbus_connection_call(c, IMSD_NAME, IMSD_PATH, "org.freedesktop.DBus.Properties",
                            "GetAll", g_variant_new("(s)", IMSD_REG),
@@ -329,7 +329,7 @@ static void imsd_vanished(GDBusConnection *c, const char *name, gpointer data)
     (void)c; (void)name;
     if (!link->present)
         return;
-    DBG("luneos-imsd is gone");
+    DBG("%s", "luneos-imsd is gone");
     link->present = FALSE;
     link->registered = link->voice = link->cellular = FALSE;
     /* its tokens went with it */
@@ -1196,7 +1196,7 @@ static int imsd_plugin_init(void)
 {
     BinderExtPlugin *ext = g_object_new(imsd_ext_get_type(), NULL);
 
-    DBG("");
+    DBG("%s", "");
     binder_ext_plugin_register(ext);
     binder_ext_plugin_unref(ext);       /* libofonobinderpluginext keeps a ref */
     return 0;
@@ -1204,7 +1204,7 @@ static int imsd_plugin_init(void)
 
 static void imsd_plugin_exit(void)
 {
-    DBG("");
+    DBG("%s", "");
     binder_ext_plugin_unregister(imsd_plugin_name);
 }
 
