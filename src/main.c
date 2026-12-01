@@ -485,11 +485,22 @@ static void name_lost(GDBusConnection *c, const char *name, gpointer data)
     g_main_loop_quit(d->loop);
 }
 
+/* Built with the oFono extension, imsd's calls and SMS reach the phone's
+ * apps, so it does voice and SMS unless told not to. Without it they
+ * would reach nothing: it does them only when asked. */
+#ifdef IMSD_OFONO_PLUGIN
+#define FEATURE_DEFAULT TRUE
+#define FEATURE_DEFAULT_HELP " (the default)"
+#else
+#define FEATURE_DEFAULT FALSE
+#define FEATURE_DEFAULT_HELP ""
+#endif
+
 int main(int argc, char **argv)
 {
     Imsd d = { 0 };
     g_autofree char *modem = NULL;
-    gboolean voice = FALSE;
+    gboolean voice = FALSE, no_voice = FALSE, no_sms = FALSE;
     g_autofree char *factory = NULL, *sms_psi = NULL, *apn = NULL;
     g_auto(GStrv) pcscf = NULL;
     gboolean sms = FALSE, lte = FALSE;
@@ -502,11 +513,16 @@ int main(int argc, char **argv)
         { "env", 'e', 0, G_OPTION_ARG_FILENAME, &d.env_path,
           "tunnel description from luneos-vowifi", "FILE" },
         { "voice", 0, 0, G_OPTION_ARG_NONE, &voice,
-          "register for voice (MMTel) and handle calls", NULL },
+          "register for voice (MMTel) and handle calls" FEATURE_DEFAULT_HELP, NULL },
+        { "no-voice", 0, 0, G_OPTION_ARG_NONE, &no_voice,
+          "no voice: calls stay on the circuit-switched side", NULL },
         { "conference-factory", 0, 0, G_OPTION_ARG_STRING, &factory,
-          "conference factory URI (default sip:mmtel@conf-factory.<home domain>)", "URI" },
+          "conference factory URI (default: the operator's known one, else "
+          "sip:mmtel@conf-factory.<home domain>)", "URI" },
         { "sms", 0, 0, G_OPTION_ARG_NONE, &sms,
-          "register for SMS over IP and handle SMS", NULL },
+          "register for SMS over IP and handle SMS" FEATURE_DEFAULT_HELP, NULL },
+        { "no-sms", 0, 0, G_OPTION_ARG_NONE, &no_sms,
+          "no SMS over IP: SMS stay on the circuit-switched side", NULL },
         { "sms-psi", 0, 0, G_OPTION_ARG_STRING, &sms_psi,
           "the service centre's PSI (default: its number as a SIP URI)", "URI" },
         { "lte", 0, 0, G_OPTION_ARG_NONE, &lte,
@@ -528,6 +544,8 @@ int main(int argc, char **argv)
         return 2;
     }
     g_option_context_free(ctx);
+    voice = ims_feature_on(FEATURE_DEFAULT, voice, no_voice);
+    sms = ims_feature_on(FEATURE_DEFAULT, sms, no_sms);
     if (!d.env_path)
         d.env_path = g_strdup("/run/luneos-vowifi/ims.env");
 

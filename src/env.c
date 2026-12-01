@@ -162,6 +162,13 @@ ImsEnv *ims_env_from_pdn(GVariant *settings, const char *const *pcscf, GError **
     return env;
 }
 
+gboolean ims_feature_on(gboolean by_default, gboolean on, gboolean off)
+{
+    if (off)
+        return FALSE;
+    return on || by_default;
+}
+
 gboolean ims_cell_from_netreg(GVariant *props, ImsCell *cell)
 {
     const char *status = NULL, *tech = NULL, *mcc = NULL, *mnc = NULL;

@@ -551,6 +551,22 @@ static void test_bearer_choose(void)
     g_assert_null(ims_bearer_choose(NULL, NULL, TRUE));
 }
 
+/* --voice/--no-voice, --sms/--no-sms over the build's default */
+static void test_feature_on(void)
+{
+    /* with the oFono extension: on, unless --no-x */
+    g_assert_true(ims_feature_on(TRUE, FALSE, FALSE));
+    g_assert_true(ims_feature_on(TRUE, TRUE, FALSE));      /* the old --voice */
+    g_assert_false(ims_feature_on(TRUE, FALSE, TRUE));
+    /* without: off, unless --x */
+    g_assert_false(ims_feature_on(FALSE, FALSE, FALSE));
+    g_assert_true(ims_feature_on(FALSE, TRUE, FALSE));
+    g_assert_false(ims_feature_on(FALSE, FALSE, TRUE));
+    /* both given: --no-x wins */
+    g_assert_false(ims_feature_on(TRUE, TRUE, TRUE));
+    g_assert_false(ims_feature_on(FALSE, TRUE, TRUE));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -567,6 +583,7 @@ int main(int argc, char **argv)
     g_test_add_func("/env/cell", test_cell);
     g_test_add_func("/env/pdn-find", test_pdn_find);
     g_test_add_func("/env/bearer-choose", test_bearer_choose);
+    g_test_add_func("/env/feature-on", test_feature_on);
     g_test_add_func("/sip/frame", test_frame);
     g_test_add_func("/ids/derive", test_identities);
     return g_test_run();

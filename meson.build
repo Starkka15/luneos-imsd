@@ -19,12 +19,19 @@ apm = dependency('webrtc-audio-processing-1', required : get_option('aec'))
 aec_args = apm.found() ? ['-DHAVE_WEBRTC_APM'] : []
 aec = static_library('imsdaec', 'src/aec.cc', cpp_args : aec_args, dependencies : apm)
 
+# The oFono extension that shows imsd's calls and SMS as the modem's own;
+# with it, imsd does voice and SMS unless told not to
+ofono = dependency('ofono', required : get_option('ofono_plugin'))
+binderext = dependency('libofonobinderpluginext', required : get_option('ofono_plugin'))
+with_plugin = ofono.found() and binderext.found()
+
 core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c', 'src/rp.c', 'src/netcfg.c',
   dependencies : [glib, gio])
 
 executable('luneos-imsd',
   'src/main.c', 'src/ofono.c', 'src/pdn.c', 'src/reg.c', 'src/sms.c', 'src/transport.c', 'src/xfrm.c',
   'src/call.c', 'src/media.c', 'src/audiod.c',
+  c_args : with_plugin ? ['-DIMSD_OFONO_PLUGIN=1'] : [],
   link_with : [core, aec],
   dependencies : [glib, gio, giounix, osip, gst, ls2],
   install : true,
@@ -45,10 +52,8 @@ executable('media-loop', 'tools/media-loop.c', 'src/media.c',
   link_with : [core, aec], dependencies : [glib, gio, gst],
   include_directories : include_directories('src'))
 
-# The oFono extension that shows these calls as the modem's IMS calls
-ofono = dependency('ofono', required : get_option('ofono_plugin'))
-binderext = dependency('libofonobinderpluginext', required : get_option('ofono_plugin'))
-if ofono.found() and binderext.found()
+# the oFono extension itself
+if with_plugin
   shared_module('imsd', 'ofono/imsd_plugin.c',
     name_prefix : '',
     # ofono.pc's Libs carry libtool flags (-module -avoid-version): headers only

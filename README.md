@@ -12,10 +12,13 @@ IMS PDN through oFono, and does the IMS side on the host:
 - registration, refresh before expiry, de-registration on stop
   (TS 24.229 5.1.1), with a back-off and a stop after two rejections so a
   misconfiguration cannot get the SIM barred
-- voice calls (`--voice`): dial, answer, hang up, DTMF, AMR-WB/AMR media,
+- voice calls: dial, answer, hang up, DTMF, AMR-WB/AMR media,
   hold and resume, a waiting call, swapping between two calls, and
-  conference calls (TS 24.147 / RFC 4579) with a party dropped on its own
-- SMS over IP (`--sms`, TS 24.341): sending with the service centre's
+  conference calls (TS 24.147 / RFC 4579) with a party dropped on its own;
+  the conference factory is the operator's where imsd knows it (Vodafone
+  NL), else TS 23.003's sip:mmtel@conf-factory.<home domain>, or
+  `--conference-factory`
+- SMS over IP (TS 24.341): sending with the service centre's
   RP-ACK, receiving with our RP-ACK, and status reports
 - the LTE IMS PDN (`--lte`): the modem's "ims" context activated through
   oFono, its interface set up by imsd, the P-CSCF from `--pcscf`;
@@ -46,15 +49,20 @@ Needs GLib 2.66+ and libosip2.
 
 ## Status
 
-Registration and voice calls work on Vodafone NL over Wi-Fi. Hold, swap,
-conference calls, SMS over IP and the LTE IMS PDN are unit-tested but not
-yet tried on a network. Over LTE, imsd needs an IPv4 address on the IMS
+On Vodafone NL over Wi-Fi (Galaxy A3 2015), registration, calls in and
+out, hold and resume, SMS over IP both ways with delivery reports, and the
+fall back to circuit-switched SMS have been tried. Conference calls merge
+on the network; their oFono side is unit-tested only so far. The LTE IMS
+PDN is unit-tested but not yet tried on a network. Over LTE, imsd needs an IPv4 address on the IMS
 PDN (its SIP, IPsec and media are IPv4 only), and a P-CSCF from
 `--pcscf`: oFono keeps the P-CSCFs the modem reports but does not publish
 them. Calls do not survive a switch between Wi-Fi and LTE yet.
 
-Without `--voice` or `--sms` the REGISTER does not advertise them, so the
-network keeps them on the circuit-switched side.
+Built with the oFono extension, imsd does voice and SMS unless started
+with `--no-voice` or `--no-sms` (`--voice` and `--sms` are still taken).
+Built without it, voice and SMS are off unless asked for. Without them the
+REGISTER does not advertise them, so the network keeps them on the
+circuit-switched side.
 
 ## License
 

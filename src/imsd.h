@@ -64,6 +64,10 @@ gsize ims_rtnl_rule(guint8 *buf, gsize size, gboolean add, const char *from, gui
 gsize ims_rtnl_default_route(guint8 *buf, gsize size, gboolean add, int ifindex,
                              const char *gateway, const char *src, guint32 table);
 
+/* a feature (voice, SMS) from its default and its --x / --no-x switches;
+ * --no-x wins */
+gboolean ims_feature_on(gboolean by_default, gboolean on, gboolean off);
+
 /* the serving LTE cell, for P-Access-Network-Info */
 typedef struct {
     char mcc[4];
