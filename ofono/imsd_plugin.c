@@ -594,6 +594,28 @@ static guint imsd_call_hangup(BinderExtCall *ext, guint call_id,
         complete, destroy, user_data);
 }
 
+/* CHLD 2 / CHLD 1: imsd holds (or ends) the active call and takes the
+ * waiting or held one, replying once both steps are through */
+static guint imsd_call_swap(BinderExtCall *ext, BINDER_EXT_CALL_SWAP_FLAGS swap_flags,
+                            BINDER_EXT_CALL_ANSWER_FLAGS answer_flags,
+                            BinderExtCallResultFunc complete, GDestroyNotify destroy,
+                            void *user_data)
+{
+    (void)answer_flags;
+    return imsd_call_request(IMSD_CALL(ext), "Swap",
+        g_variant_new("(b)", (swap_flags & BINDER_EXT_CALL_SWAP_FLAG_HANGUP) != 0),
+        complete, destroy, user_data);
+}
+
+static guint imsd_call_conference(BinderExtCall *ext, BINDER_EXT_CALL_CONFERENCE_FLAGS flags,
+                                  BinderExtCallResultFunc complete, GDestroyNotify destroy,
+                                  void *user_data)
+{
+    (void)flags;
+    return imsd_call_request(IMSD_CALL(ext), "Conference", NULL, complete, destroy,
+                             user_data);
+}
+
 static guint imsd_call_send_dtmf(BinderExtCall *ext, const char *tones,
                                  BinderExtCallResultFunc complete, GDestroyNotify destroy,
                                  void *user_data)
@@ -661,6 +683,8 @@ static void imsd_call_iface_init(BinderExtCallInterface *iface)
     iface->get_calls = imsd_call_get_calls;
     iface->dial = imsd_call_dial;
     iface->answer = imsd_call_answer;
+    iface->swap = imsd_call_swap;
+    iface->conference = imsd_call_conference;
     iface->send_dtmf = imsd_call_send_dtmf;
     iface->hangup = imsd_call_hangup;
     iface->cancel = imsd_call_cancel;

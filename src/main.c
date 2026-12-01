@@ -36,6 +36,10 @@ static const char introspection[] =
     "    <method name='Hangup'><arg name='id' type='u' direction='in'/>"
     "      <arg name='how' type='s' direction='in'/></method>"
     "    <method name='SendTones'><arg name='tones' type='s' direction='in'/></method>"
+    "    <method name='Hold'><arg name='id' type='u' direction='in'/>"
+    "      <arg name='hold' type='b' direction='in'/></method>"
+    "    <method name='Swap'><arg name='hangup_active' type='b' direction='in'/></method>"
+    "    <method name='Conference'/>"
     "    <method name='GetCalls'><arg name='calls' type='a(usbssb)' direction='out'/></method>"
     "    <signal name='CallsChanged'><arg name='calls' type='a(usbssb)'/></signal>"
     "    <signal name='Disconnected'><arg name='id' type='u'/>"
@@ -93,6 +97,20 @@ static GVariant *get_property(GDBusConnection *c, const char *sender,
 
 static const GDBusInterfaceVTable vtable = { NULL, get_property, NULL, { 0 } };
 
+/* the reply to a request that took a SIP round trip */
+static void op_reply(ImsCalls *calls, gboolean ok, gpointer data)
+{
+    GDBusMethodInvocation *inv = data;
+
+    (void)calls;
+    if (ok)
+        g_dbus_method_invocation_return_value(inv, NULL);
+    else
+        g_dbus_method_invocation_return_error(inv, G_IO_ERROR, G_IO_ERROR_FAILED,
+                                              "%s failed",
+                                              g_dbus_method_invocation_get_method_name(inv));
+}
+
 static void calls_method(GDBusConnection *c, const char *sender, const char *path,
                          const char *iface, const char *method, GVariant *params,
                          GDBusMethodInvocation *inv, gpointer data)
@@ -137,6 +155,22 @@ static void calls_method(GDBusConnection *c, const char *sender, const char *pat
         if (ims_calls_send_tones(d->calls, tones, &e))
             g_dbus_method_invocation_return_value(inv, NULL);
         else
+            g_dbus_method_invocation_take_error(inv, e);
+    } else if (!g_strcmp0(method, "Hold")) {
+        guint id;
+        gboolean hold;
+
+        g_variant_get(params, "(ub)", &id, &hold);
+        if (!ims_calls_hold(d->calls, id, hold, op_reply, inv, &e))
+            g_dbus_method_invocation_take_error(inv, e);
+    } else if (!g_strcmp0(method, "Swap")) {
+        gboolean hangup_active;
+
+        g_variant_get(params, "(b)", &hangup_active);
+        if (!ims_calls_swap(d->calls, hangup_active, op_reply, inv, &e))
+            g_dbus_method_invocation_take_error(inv, e);
+    } else if (!g_strcmp0(method, "Conference")) {
+        if (!ims_calls_conference(d->calls, op_reply, inv, &e))
             g_dbus_method_invocation_take_error(inv, e);
     } else if (!g_strcmp0(method, "GetCalls")) {
         g_dbus_method_invocation_return_value(inv,
@@ -268,6 +302,7 @@ int main(int argc, char **argv)
     Imsd d = { 0 };
     g_autofree char *modem = NULL;
     gboolean voice = FALSE;
+    g_autofree char *factory = NULL;
     GError *error = NULL;
     GDBusNodeInfo *info;
     GOptionContext *ctx;
@@ -278,6 +313,8 @@ int main(int argc, char **argv)
           "tunnel description from luneos-vowifi", "FILE" },
         { "voice", 0, 0, G_OPTION_ARG_NONE, &voice,
           "register for voice (MMTel) and handle calls", NULL },
+        { "conference-factory", 0, 0, G_OPTION_ARG_STRING, &factory,
+          "conference factory URI (default sip:mmtel@conf-factory.<home domain>)", "URI" },
         { NULL, 0, 0, 0, NULL, NULL, NULL }
     };
     guint owner;
@@ -305,6 +342,7 @@ int main(int argc, char **argv)
     if (voice) {
         ims_audiod_init(NULL);
         d.calls = ims_calls_new(d.reg, calls_changed, call_disconnected, call_ring, &d);
+        ims_calls_set_conference_factory(d.calls, factory);
     }
 
     info = g_dbus_node_info_new_for_xml(introspection, NULL);
