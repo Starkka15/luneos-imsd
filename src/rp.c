@@ -20,7 +20,6 @@ char *ims_rp_sc_number(const char *raw)
 {
     const char *p, *q;
     char *num, *end = NULL;
-    long type;
 
     if (!raw)
         return NULL;
@@ -36,7 +35,8 @@ char *ims_rp_sc_number(const char *raw)
     for (q++; g_ascii_isspace(*q); q++)
         ;
     if (*q == ',') {
-        type = strtol(q + 1, &end, 10);
+        long type = strtol(q + 1, &end, 10);
+
         if (type == 145 && end != q + 1 && num[0] != '+') {
             char *intl = g_strconcat("+", num, NULL);
 
