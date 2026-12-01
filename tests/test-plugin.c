@@ -311,6 +311,22 @@ static void test_sms_smsc(void)
 }
 
 /* imsd's errors: CS for what IMS could not do, final when the SC said no */
+/* oFono's IMS registration is SMS capable only through the IMS interface's
+ * flags; without SMS there, binder_sms never uses the SMS extension */
+static void test_ims_flags(void)
+{
+    Fixture f;
+
+    setup(&f);
+    g_assert_cmpint(binder_ext_ims_get_interface_flags(f.ims) &
+                    BINDER_EXT_IMS_INTERFACE_FLAG_VOICE_SUPPORT, !=, 0);
+    g_assert_cmpint(binder_ext_ims_get_interface_flags(f.ims) &
+                    BINDER_EXT_IMS_INTERFACE_FLAG_SMS_SUPPORT, !=, 0);
+    g_assert_cmpint(binder_ext_sms_get_interface_flags(f.sms) &
+                    BINDER_EXT_SMS_INTERFACE_FLAG_IMS_SUPPORT, !=, 0);
+    teardown(&f);
+}
+
 static void test_sms_result(void)
 {
     static const struct { GQuark d; int code; BINDER_EXT_SMS_SEND_RESULT want; } t[] = {
@@ -345,5 +361,6 @@ int main(int argc, char **argv)
     g_test_add_func("/plugin/sms-send", test_sms_send);
     g_test_add_func("/plugin/sms-smsc", test_sms_smsc);
     g_test_add_func("/plugin/sms-result", test_sms_result);
+    g_test_add_func("/plugin/ims-flags", test_ims_flags);
     return g_test_run();
 }

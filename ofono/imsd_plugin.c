@@ -520,7 +520,10 @@ static void imsd_ims_remove_handler(BinderExtIms *ext, gulong id)
 
 static void imsd_ims_iface_init(BinderExtImsInterface *iface)
 {
-    iface->flags |= BINDER_EXT_IMS_INTERFACE_FLAG_VOICE_SUPPORT;
+    /* binder_ims_reg takes oFono's IMS capabilities from these flags, and
+     * binder_sms sends over the SMS extension only when SMS is among them */
+    iface->flags |= BINDER_EXT_IMS_INTERFACE_FLAG_VOICE_SUPPORT |
+                    BINDER_EXT_IMS_INTERFACE_FLAG_SMS_SUPPORT;
     iface->version = BINDER_EXT_IMS_INTERFACE_VERSION;
     iface->get_state = imsd_ims_get_state;
     iface->get_registration_technology = imsd_ims_get_registration_technology;
