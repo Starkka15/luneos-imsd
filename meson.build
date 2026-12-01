@@ -19,7 +19,7 @@ apm = dependency('webrtc-audio-processing-1', required : get_option('aec'))
 aec_args = apm.found() ? ['-DHAVE_WEBRTC_APM'] : []
 aec = static_library('imsdaec', 'src/aec.cc', cpp_args : aec_args, dependencies : apm)
 
-core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c',
+core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c', 'src/rp.c',
   dependencies : [glib, gio])
 
 executable('luneos-imsd',
@@ -70,6 +70,11 @@ test_amr = executable('test-amr', 'tests/test-amr.c',
   link_with : core, dependencies : [glib, gio],
   include_directories : include_directories('src'))
 test('amr', test_amr)
+
+test_sms = executable('test-sms', 'tests/test-sms.c',
+  link_with : core, dependencies : [glib, gio],
+  include_directories : include_directories('src'))
+test('sms', test_sms)
 
 # call.c with a fake registration and fake media
 test_call = executable('test-call', 'tests/test-call.c', 'src/call.c',

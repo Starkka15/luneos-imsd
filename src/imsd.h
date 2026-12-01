@@ -328,6 +328,38 @@ GVariant *ims_calls_list(ImsCalls *calls);
 void ims_calls_sip(ImsReg *reg, void *msg, ImsTpKind kind, const char *peer,
                    guint16 pport, guint16 lport, gpointer user_data);
 
+/* SMS over IP (TS 24.341): the relay layer it carries (TS 24.011 7.3) */
+typedef enum {
+    IMS_RP_DATA_MS = 0,               /* MS -> network */
+    IMS_RP_DATA_N = 1,
+    IMS_RP_ACK_MS = 2,
+    IMS_RP_ACK_N = 3,
+    IMS_RP_ERROR_MS = 4,
+    IMS_RP_ERROR_N = 5,
+    IMS_RP_SMMA = 6
+} ImsRpType;
+
+typedef struct {
+    ImsRpType type;
+    guint8 mr;                        /* RP-Message Reference */
+    GBytes *oa;                       /* RP-DATA N->MS: the SC address, as
+                                       * oFono's PDU starts (length, TOA, BCD) */
+    GBytes *ud;                       /* the TPDU, if there is one */
+    int cause;                        /* RP-ERROR: RP-Cause, else -1 */
+} ImsRp;
+
+/* the SC address (+E.164 or national digits) as length, TOA, BCD */
+GBytes *ims_rp_address(const char *number, GError **error);
+/* and back: "+316..." or the digits; NULL if malformed */
+char *ims_rp_address_str(const guint8 *addr, gsize len);
+GBytes *ims_rp_data_ms(guint8 mr, const char *smsc, const guint8 *tpdu, gsize tpdu_len,
+                       GError **error);
+/* RP-ACK with an empty SMS-DELIVER-REPORT; RP-ERROR with its cause */
+GBytes *ims_rp_ack_ms(guint8 mr);
+GBytes *ims_rp_error_ms(guint8 mr, guint8 cause);
+gboolean ims_rp_parse(const guint8 *data, gsize len, ImsRp *out, GError **error);
+void ims_rp_clear(ImsRp *rp);
+
 /* audiod: the call mode for calls whose audio is on the host */
 void ims_audiod_init(GMainContext *ctx);
 /* lines_json: the "lines" array of phone/CallStatusUpdate */
