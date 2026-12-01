@@ -87,9 +87,12 @@ static gboolean stream_in(int fd, GIOCondition cond, gpointer data)
         return G_SOURCE_REMOVE;
     }
     while ((len = ims_sip_frame_length((const char *)s->buf->data, s->buf->len))) {
-        /* NUL-terminated copy for the parser */
-        char *msg = g_strndup((const char *)s->buf->data, len);
+        /* NUL-terminated copy for the parser, all of it: a body (an SMS)
+         * may hold NULs, and the parser is given len */
+        char *msg = g_malloc(len + 1);
 
+        memcpy(msg, s->buf->data, len);
+        msg[len] = '\0';
         g_byte_array_remove_range(s->buf, 0, (guint)len);
         s->tp->recv(s->tp, msg, len, IMS_TP_TCP, s->peer, s->peer_port,
                     s->local_port, s->tp->user_data);
