@@ -347,6 +347,95 @@ static void test_sms_result(void)
     }
 }
 
+/* --------------------------------------------------- oFono restart */
+
+/* ofono-binder-plugin's two halves, as 1.1.42 has them: binder_ims_reg
+ * reads the extension when it is made and then keeps what it read,
+ * passing on only what changes; binder_ims (oFono's IMS atom) gets
+ * Registered from registration_status() when it starts, but the
+ * technology only from such a change, and then asks to register. */
+typedef struct {
+    gboolean registered;                /* binder_ims_reg's */
+    BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY tech;
+    gboolean atom_up;
+    gboolean atom_registered;           /* oFono's IMS Registered */
+    BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY atom_tech;  /* ... RegistrationTechnology */
+    int unregistered;                   /* times Registered went false */
+    gboolean done;
+} FakeImsReg;
+
+static void ims_reg_read(BinderExtIms *ext, void *user_data)
+{
+    FakeImsReg *r = user_data;
+    gboolean reg = binder_ext_ims_get_state(ext) == BINDER_EXT_IMS_STATE_REGISTERED;
+    BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY tech = reg ?
+        binder_ext_ims_get_registration_technology(ext) :
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN;
+    gboolean changed = reg != r->registered || tech != r->tech;
+
+    r->registered = reg;
+    r->tech = tech;
+    if (changed && r->atom_up) {        /* binder_ims_notify() */
+        if (r->atom_registered && !reg)
+            r->unregistered++;
+        r->atom_registered = reg;
+        r->atom_tech = reg ? tech : BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN;
+    }
+}
+
+static void ims_registered(BinderExtIms *ext, BINDER_EXT_IMS_RESULT result, void *user_data)
+{
+    (void)ext;
+    g_assert_cmpint(result, ==, BINDER_EXT_IMS_RESULT_OK);
+    ((FakeImsReg *)user_data)->done = TRUE;
+}
+
+/* oFono restarted while imsd is registered over Wi-Fi: the atom shows
+ * iwlan, and Registered never goes false on the way */
+static void test_tech_after_ofono_restart(void)
+{
+    Fixture f;
+    FakeImsReg r = { 0 };
+    gulong h;
+
+    setup(&f);
+    props(&f, "registered", TRUE, "iwlan");     /* imsd's GetAll */
+    ims_reg_read(f.ims, &r);                     /* binder_ims_reg_new() */
+    h = binder_ext_ims_add_state_handler(f.ims, ims_reg_read, &r);
+    r.atom_up = TRUE;                            /* binder_ims_start() */
+    r.atom_registered = r.registered;            /* registration_status() */
+    g_assert_cmpint(r.atom_tech, ==, BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN);
+    g_assert_cmpuint(binder_ext_ims_set_registration(f.ims, BINDER_EXT_IMS_REGISTRATION_ON,
+                                                     ims_registered, NULL, &r), !=, 0);
+    while (!r.done)
+        g_main_context_iteration(NULL, TRUE);
+    g_assert_true(r.atom_registered);
+    g_assert_cmpint(r.atom_tech, ==, BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
+    g_assert_cmpint(r.unregistered, ==, 0);
+    g_assert_cmpint(tech(&f), ==, BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
+
+    /* not registered: nothing to announce, and OFF is no resync */
+    props(&f, "idle", TRUE, "iwlan");
+    r.done = FALSE;
+    state_signals = 0;
+    binder_ext_ims_set_registration(f.ims, BINDER_EXT_IMS_REGISTRATION_ON, ims_registered,
+                                    NULL, &r);
+    while (!r.done)
+        g_main_context_iteration(NULL, TRUE);
+    g_assert_cmpint(state_signals, ==, 0);
+    props(&f, "registered", TRUE, "cellular");
+    state_signals = 0;
+    r.done = FALSE;
+    binder_ext_ims_set_registration(f.ims, BINDER_EXT_IMS_REGISTRATION_OFF, ims_registered,
+                                    NULL, &r);
+    while (!r.done)
+        g_main_context_iteration(NULL, TRUE);
+    g_assert_cmpint(state_signals, ==, 0);
+    g_assert_cmpint(r.atom_tech, ==, BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_CELLULAR);
+    binder_ext_ims_remove_handler(f.ims, h);
+    teardown(&f);
+}
+
 /* ---------------------------------------------------- conference */
 
 /* oFono's side of the calls, as ofono-binder-plugin and oFono's voicecall
@@ -578,5 +667,6 @@ int main(int argc, char **argv)
     g_test_add_func("/plugin/conference-parties-stay-calls", test_conference_parties_stay_calls);
     g_test_add_func("/plugin/conference-needs-two-up", test_conference_needs_two_up);
     g_test_add_func("/plugin/remote-hold", test_remote_hold);
+    g_test_add_func("/plugin/tech-after-ofono-restart", test_tech_after_ofono_restart);
     return g_test_run();
 }

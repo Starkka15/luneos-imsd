@@ -52,6 +52,7 @@ typedef struct imsd_link {
     gboolean registered;
     gboolean voice;
     gboolean cellular;                  /* imsd's Bearer is "cellular" */
+    gboolean resync;                    /* technology shown as unknown, briefly */
     GPtrArray *calls;                   /* BinderExtCallInfo*, NULL-terminated */
     GObject *ims;                       /* ImsdIms, not referenced */
     GObject *call;                      /* ImsdCall, not referenced */
@@ -150,7 +151,7 @@ static void imsd_link_set_calls(ImsdLink *link, GVariant *list)
 /* what oFono is told: registered for voice and over which bearer */
 static BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY imsd_link_technology(ImsdLink *link)
 {
-    if (!link->present || !link->registered || !link->voice)
+    if (!link->present || !link->registered || !link->voice || link->resync)
         return BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN;
     return link->cellular ? BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_CELLULAR
                           : BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN;
@@ -474,10 +475,28 @@ imsd_ims_get_registration_technology(BinderExtIms *ext)
 
 typedef struct {
     BinderExtIms *ext;
+    BINDER_EXT_IMS_REGISTRATION registration;
     BinderExtImsResultFunc complete;
     GDestroyNotify destroy;
     void *user_data;
 } ImsdImsDone;
+
+/* oFono's IMS atom asks to register once it is up (binder_ims_start).
+ * binder_ims passes the registration technology on to it only when
+ * binder_ims_reg sees the technology change, and binder_ims_reg read it
+ * when it was made, before the atom: with imsd registered already (oFono
+ * restarted), the atom kept "unknown" and a Wi-Fi call showed as VoLTE.
+ * The technology is announced as unknown and then as it is, so it changes
+ * once the atom is there; the registration itself stays as it is. */
+static void imsd_ims_resync(GObject *ims, ImsdLink *link)
+{
+    if (imsd_link_technology(link) == BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN)
+        return;
+    link->resync = TRUE;
+    imsd_ims_changed(ims);
+    link->resync = FALSE;
+    imsd_ims_changed(ims);
+}
 
 static gboolean imsd_ims_complete(gpointer data)
 {
@@ -485,6 +504,8 @@ static gboolean imsd_ims_complete(gpointer data)
 
     if (d->complete)
         d->complete(d->ext, BINDER_EXT_IMS_RESULT_OK, d->user_data);
+    if (d->registration == BINDER_EXT_IMS_REGISTRATION_ON && IMSD_IMS(d->ext)->link)
+        imsd_ims_resync(G_OBJECT(d->ext), IMSD_IMS(d->ext)->link);
     return G_SOURCE_REMOVE;
 }
 
@@ -507,8 +528,8 @@ static guint imsd_ims_set_registration(BinderExtIms *ext,
 {
     ImsdImsDone *d = g_new0(ImsdImsDone, 1);
 
-    (void)registration;
     d->ext = g_object_ref(ext);
+    d->registration = registration;
     d->complete = complete;
     d->destroy = destroy;
     d->user_data = user_data;
