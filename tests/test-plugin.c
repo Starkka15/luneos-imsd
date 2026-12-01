@@ -380,7 +380,7 @@ static void ofono_calls_changed(BinderExtCall *ext, void *user_data)
         if (!still)
             o->ended++;
     }
-    memcpy(o->seen, now, sizeof(now));
+    memcpy(o->seen, now, n * sizeof(now[0]));
     o->n_seen = n;
 }
 
