@@ -347,6 +347,131 @@ static void test_sms_result(void)
     }
 }
 
+/* ---------------------------------------------------- conference */
+
+/* oFono's side of the calls, as ofono-binder-plugin and oFono's voicecall
+ * atom treat them: binder_voicecall_ext_calls_changed() leaves out every
+ * MPTY-flagged call, oFono takes a call that leaves the list as ended, and
+ * multiparty_create_callback() builds the multiparty call from the calls
+ * active or held when CreateMultiparty completes ("size is less than 2
+ * panic!" with fewer) */
+typedef struct {
+    guint seen[8];                      /* the ids oFono has */
+    guint n_seen;
+    int ended;                          /* calls gone without a hangup */
+    int mpty_size;                      /* after a successful CreateMultiparty */
+    gboolean panic;
+} FakeOfono;
+
+static void ofono_calls_changed(BinderExtCall *ext, void *user_data)
+{
+    FakeOfono *o = user_data;
+    const BinderExtCallInfo *const *ci = binder_ext_call_get_calls(ext);
+    guint now[8], n = 0;
+
+    for (; *ci; ci++)
+        if (!((*ci)->flags & BINDER_EXT_CALL_FLAG_MPTY) && n < G_N_ELEMENTS(now))
+            now[n++] = (*ci)->call_id;
+    for (guint i = 0; i < o->n_seen; i++) {
+        gboolean still = FALSE;
+
+        for (guint j = 0; j < n; j++)
+            still |= now[j] == o->seen[i];
+        if (!still)
+            o->ended++;
+    }
+    memcpy(o->seen, now, sizeof(now));
+    o->n_seen = n;
+}
+
+static void ofono_multiparty_created(FakeOfono *o, BinderExtCall *ext,
+                                     BINDER_EXT_CALL_RESULT result)
+{
+    const BinderExtCallInfo *const *ci = binder_ext_call_get_calls(ext);
+    int n = 0;
+
+    if (result != BINDER_EXT_CALL_RESULT_OK)
+        return;                         /* oFono fails the D-Bus call */
+    for (; *ci; ci++)
+        if (!((*ci)->flags & BINDER_EXT_CALL_FLAG_MPTY) &&
+            ((*ci)->state == BINDER_EXT_CALL_STATE_ACTIVE ||
+             (*ci)->state == BINDER_EXT_CALL_STATE_HOLDING))
+            n++;
+    o->mpty_size = n;
+    o->panic = n < 2;
+}
+
+/* imsd's CallsChanged: ids 1 and 2, "state,mpty" each */
+static void imsd_calls(ImsdLink *link, const char *s1, gboolean m1, const char *s2,
+                       gboolean m2)
+{
+    GVariant *v = g_variant_ref_sink(g_variant_new_parsed(
+        "[(uint32 1, %s, false, '+31611111111', '', %b),"
+        " (uint32 2, %s, false, '+31622222222', '', %b)]", s1, m1, s2, m2));
+
+    imsd_link_set_calls(link, v);
+    g_variant_unref(v);
+    imsd_call_changed(link->call);
+}
+
+/* the A3 merge on Vodafone NL: a party joins while the other is still
+ * held, then both, then imsd answers Conference */
+static void test_conference_parties_stay_calls(void)
+{
+    Fixture f;
+    FakeOfono o = { 0 };
+    BinderExtCall *call;
+    gulong h;
+
+    setup(&f);
+    call = g_object_new(imsd_call_get_type(), NULL);
+    IMSD_CALL(call)->link = f.link;
+    f.link->call = G_OBJECT(call);
+    h = binder_ext_call_add_calls_changed_handler(call, ofono_calls_changed, &o);
+    imsd_calls(f.link, "held", FALSE, "active", FALSE);
+    g_assert_cmpuint(o.n_seen, ==, 2);
+    imsd_calls(f.link, "held", FALSE, "held", FALSE);         /* call 2 held */
+    imsd_calls(f.link, "active", TRUE, "held", FALSE);        /* call 1 joining */
+    g_assert_cmpint(o.ended, ==, 0);
+    imsd_calls(f.link, "active", TRUE, "active", TRUE);       /* both in */
+    g_assert_cmpint(o.ended, ==, 0);
+    g_assert_cmpuint(o.n_seen, ==, 2);
+    ofono_multiparty_created(&o, call, imsd_call_result(f.link, TRUE, TRUE));
+    g_assert_false(o.panic);
+    g_assert_cmpint(o.mpty_size, ==, 2);
+    /* the conference held: both parties held, still there */
+    imsd_calls(f.link, "held", TRUE, "held", TRUE);
+    g_assert_cmpint(o.ended, ==, 0);
+    binder_ext_call_remove_handler(call, h);
+    f.link->call = NULL;
+    g_object_unref(call);
+    teardown(&f);
+}
+
+/* imsd says merged, but only one call is up: oFono gets a failure, not a
+ * multiparty call of one */
+static void test_conference_needs_two_up(void)
+{
+    Fixture f;
+    GVariant *v;
+
+    setup(&f);
+    v = g_variant_ref_sink(g_variant_new_parsed(
+        "[(uint32 1, 'active', false, '+31611111111', '', true)]"));
+    imsd_link_set_calls(f.link, v);
+    g_variant_unref(v);
+    g_assert_cmpint(imsd_call_result(f.link, TRUE, TRUE), ==, BINDER_EXT_CALL_RESULT_ERROR);
+    /* other requests and a failed reply are as they were */
+    g_assert_cmpint(imsd_call_result(f.link, FALSE, TRUE), ==, BINDER_EXT_CALL_RESULT_OK);
+    g_assert_cmpint(imsd_call_result(f.link, TRUE, FALSE), ==, BINDER_EXT_CALL_RESULT_ERROR);
+    v = g_variant_ref_sink(g_variant_new_parsed(
+        "[(uint32 1, 'active', false, '', '', true), (uint32 2, 'held', false, '', '', false)]"));
+    imsd_link_set_calls(f.link, v);
+    g_variant_unref(v);
+    g_assert_cmpint(imsd_call_result(f.link, TRUE, TRUE), ==, BINDER_EXT_CALL_RESULT_OK);
+    teardown(&f);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -362,5 +487,7 @@ int main(int argc, char **argv)
     g_test_add_func("/plugin/sms-smsc", test_sms_smsc);
     g_test_add_func("/plugin/sms-result", test_sms_result);
     g_test_add_func("/plugin/ims-flags", test_ims_flags);
+    g_test_add_func("/plugin/conference-parties-stay-calls", test_conference_parties_stay_calls);
+    g_test_add_func("/plugin/conference-needs-two-up", test_conference_needs_two_up);
     return g_test_run();
 }

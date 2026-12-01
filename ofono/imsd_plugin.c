@@ -125,9 +125,14 @@ static void imsd_link_set_calls(ImsdLink *link, GVariant *list)
             ci->call_id = id;
             ci->type = BINDER_EXT_CALL_TYPE_VOICE;
             ci->state = imsd_state(state);
+            /* No BINDER_EXT_CALL_FLAG_MPTY for a conference's parties:
+             * ofono-binder-plugin hides MPTY calls from oFono, which then
+             * takes them as ended, and oFono keeps its own multiparty
+             * list from the calls active or held when CreateMultiparty
+             * completes. The parties stay plain live calls. */
+            (void)mpty;
             ci->flags = BINDER_EXT_CALL_FLAG_IMS |
-                        (incoming ? BINDER_EXT_CALL_FLAG_INCOMING : 0) |
-                        (mpty ? BINDER_EXT_CALL_FLAG_MPTY : 0);
+                        (incoming ? BINDER_EXT_CALL_FLAG_INCOMING : 0);
             ci->toa = number[0] == '+' ? BINDER_EXT_TOA_INTERNATIONAL
                                        : BINDER_EXT_TOA_LOCAL;
             /* oFono wants the number without the plus for international */
@@ -588,6 +593,7 @@ static void imsd_call_ring(GObject *call)
 typedef struct {
     ImsdCall *self;
     guint id;
+    gboolean conference;               /* CreateMultiparty */
     GCancellable *cancel;
     BinderExtCallResultFunc complete;
     GDestroyNotify destroy;
@@ -602,6 +608,35 @@ static void imsd_call_req_free(gpointer p)
         r->destroy(r->user_data);
     g_object_unref(r->cancel);
     g_free(r);
+}
+
+/* the calls oFono would put in a multiparty call: active or held */
+static guint imsd_link_calls_up(const ImsdLink *link)
+{
+    guint n = 0;
+
+    for (guint i = 0; i + 1 < link->calls->len; i++) {
+        const BinderExtCallInfo *ci = g_ptr_array_index(link->calls, i);
+
+        if (ci->state == BINDER_EXT_CALL_STATE_ACTIVE ||
+            ci->state == BINDER_EXT_CALL_STATE_HOLDING)
+            n++;
+    }
+    return n;
+}
+
+/* what a request's reply means to oFono. A conference only succeeds with
+ * two calls up: oFono builds its multiparty call from them, and with fewer
+ * it logs "size is less than 2 panic!" and goes on with a broken list. */
+static BINDER_EXT_CALL_RESULT imsd_call_result(const ImsdLink *link, gboolean conference,
+                                               gboolean ok)
+{
+    if (ok && conference && imsd_link_calls_up(link) < 2) {
+        ofono_warn("imsd: conference merged, but %u call(s) up; failing it",
+                   imsd_link_calls_up(link));
+        ok = FALSE;
+    }
+    return ok ? BINDER_EXT_CALL_RESULT_OK : BINDER_EXT_CALL_RESULT_ERROR;
 }
 
 static void imsd_call_done(GObject *src, GAsyncResult *res, gpointer data)
@@ -623,8 +658,8 @@ static void imsd_call_done(GObject *src, GAsyncResult *res, gpointer data)
     if (v)
         g_variant_unref(v);
     if (r->complete)
-        r->complete(BINDER_EXT_CALL(r->self), v ? BINDER_EXT_CALL_RESULT_OK
-                                                : BINDER_EXT_CALL_RESULT_ERROR,
+        r->complete(BINDER_EXT_CALL(r->self),
+                    imsd_call_result(r->self->link, r->conference, v != NULL),
                     r->user_data);
     g_hash_table_remove(r->self->requests, GUINT_TO_POINTER(r->id));
 }
@@ -650,6 +685,7 @@ static guint imsd_call_request(ImsdCall *self, const char *method, GVariant *arg
     r->destroy = destroy;
     r->user_data = user_data;
     /* the table frees the request; a cancelled call frees it itself */
+    r->conference = !strcmp(method, "Conference");
     g_hash_table_insert(self->requests, GUINT_TO_POINTER(r->id), r);
     imsd_bus_call(self->link->bus, IMSD_CALLS, method, args, NULL, r->cancel,
                   imsd_call_done, r);
