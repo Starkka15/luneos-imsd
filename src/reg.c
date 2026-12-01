@@ -81,6 +81,8 @@ struct _ImsReg {
 
     gboolean voice;                   /* advertise MMTel: calls come here */
     gboolean sms;                     /* advertise SMS over IP (TS 24.341) */
+    ImsCell cell;                     /* the LTE cell, for PANI */
+    gboolean has_cell;
     ImsRegSipFunc sip_cb;             /* everything that is not REGISTER */
     gpointer sip_data;
 };
@@ -268,6 +270,13 @@ static char *build_register(ImsReg *reg, const char *transport,
     g_string_append_printf(m, "Security-Client: %s\r\n", sec);
     if (verify && reg->security_verify)
         g_string_append_printf(m, "Security-Verify: %s\r\n", reg->security_verify);
+    /* over LTE (TS 24.229 5.1.1.2.1); the ePDG registration has always
+     * gone without it */
+    if (reg->env->bearer == IMS_BEARER_LTE) {
+        g_autofree char *pani = ims_reg_pani(reg);
+
+        g_string_append_printf(m, "P-Access-Network-Info: %s\r\n", pani);
+    }
     g_string_append(m, "Require: sec-agree\r\nProxy-Require: sec-agree\r\n"
                        "Supported: path, sec-agree\r\n"
                        "Allow: INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, NOTIFY, MESSAGE, OPTIONS\r\n"
@@ -410,9 +419,12 @@ static void aka_done(const ImsAka *aka, gpointer data)
     set = g_new0(ImsSaSet, 1);
     set->ue = g_strdup(reg->env->vip);
     set->pcscf = g_strdup(pcscf(reg));
-    set->tunnel_local = g_strdup(reg->env->local);
-    set->tunnel_remote = g_strdup(reg->env->epdg);
-    set->tunnel_reqid = reg->env->reqid;
+    if (reg->env->bearer == IMS_BEARER_EPDG) {
+        /* nested in the tunnel; over LTE they stand alone */
+        set->tunnel_local = g_strdup(reg->env->local);
+        set->tunnel_remote = g_strdup(reg->env->epdg);
+        set->tunnel_reqid = reg->env->reqid;
+    }
     set->port_uc = reg->port_uc;
     set->port_us = reg->port_us;
     set->port_pc = reg->chosen.port_c;
@@ -776,14 +788,7 @@ void ims_reg_start(ImsReg *reg, const ImsEnv *env)
             return;
         teardown(reg);
         ims_env_free(reg->env);
-        reg->env = g_new0(ImsEnv, 1);
-        reg->env->vip = g_strdup(env->vip);
-        for (int i = 0; i < env->n_pcscf; i++)
-            reg->env->pcscf[i] = g_strdup(env->pcscf[i]);
-        reg->env->n_pcscf = env->n_pcscf;
-        reg->env->local = g_strdup(env->local);
-        reg->env->epdg = g_strdup(env->epdg);
-        reg->env->reqid = env->reqid;
+        reg->env = ims_env_copy(env);
         reg->halted = FALSE;
         reg->rejections = 0;
         reg->backoff = BACKOFF_MIN_S;
@@ -892,11 +897,21 @@ const char *ims_bearer_name(ImsBearer bearer)
     return bearer == IMS_BEARER_LTE ? "cellular" : "iwlan";
 }
 
-/* only the ePDG for now */
 ImsBearer ims_reg_bearer(ImsReg *reg)
 {
-    (void)reg;
-    return IMS_BEARER_EPDG;
+    return reg->env ? reg->env->bearer : IMS_BEARER_EPDG;
+}
+
+void ims_reg_set_cell(ImsReg *reg, const ImsCell *cell)
+{
+    reg->has_cell = cell != NULL;
+    if (cell)
+        reg->cell = *cell;
+}
+
+char *ims_reg_pani(ImsReg *reg)
+{
+    return ims_pani(ims_reg_bearer(reg), reg->has_cell ? &reg->cell : NULL);
 }
 
 void ims_reg_set_voice(ImsReg *reg, gboolean voice)

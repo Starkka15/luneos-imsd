@@ -157,8 +157,107 @@ static void test_env(void)
     g_assert_null(bad);
     g_assert_error(e, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
     g_clear_error(&e);
+    g_assert_cmpint(env->bearer, ==, IMS_BEARER_EPDG);
     ims_env_free(env);
     ims_env_free(same);
+}
+
+static GVariant *pdn_settings(const char *method, const char *addr, const char *mask,
+                              const char *const *proxies)
+{
+    GVariantBuilder b;
+
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&b, "{sv}", "Interface", g_variant_new_string("rmnet1"));
+    if (method)
+        g_variant_builder_add(&b, "{sv}", "Method", g_variant_new_string(method));
+    if (addr)
+        g_variant_builder_add(&b, "{sv}", "Address", g_variant_new_string(addr));
+    if (mask)
+        g_variant_builder_add(&b, "{sv}", "Netmask", g_variant_new_string(mask));
+    g_variant_builder_add(&b, "{sv}", "Gateway", g_variant_new_string("10.1.2.1"));
+    if (proxies)
+        g_variant_builder_add(&b, "{sv}", "ProxyCSCF", g_variant_new_strv(proxies, -1));
+    return g_variant_ref_sink(g_variant_builder_end(&b));
+}
+
+/* the LTE IMS PDN from oFono's context settings */
+static void test_env_pdn(void)
+{
+    static const char *const fallback[] = { "10.9.9.9", "fe80::1", NULL };
+    static const char *const proxies[] = { "10.8.8.8", "10.8.8.9", NULL };
+    GVariant *s = pdn_settings("static", "10.1.2.3", "255.255.255.0", NULL);
+    GVariant *s2 = pdn_settings("static", "10.1.2.3", "255.255.255.252", proxies);
+    GVariant *dhcp = pdn_settings("dhcp", NULL, NULL, NULL);
+    GVariant *odd = pdn_settings("static", "10.1.2.3", "255.0.255.0", NULL);
+    GError *e = NULL;
+    ImsEnv *env = ims_env_from_pdn(s, fallback, &e), *env2, *copy, *env3;
+
+    g_assert_no_error(e);
+    g_assert_cmpint(env->bearer, ==, IMS_BEARER_LTE);
+    g_assert_cmpstr(env->iface, ==, "rmnet1");
+    g_assert_cmpstr(env->vip, ==, "10.1.2.3");
+    g_assert_cmpstr(env->gateway, ==, "10.1.2.1");
+    g_assert_cmpuint(env->prefix, ==, 24);
+    /* the IPv6 one is skipped: imsd is IPv4 only */
+    g_assert_cmpint(env->n_pcscf, ==, 1);
+    g_assert_cmpstr(env->pcscf[0], ==, "10.9.9.9");
+    g_assert_cmpuint(env->reqid, ==, 0);
+    /* the context's own P-CSCFs come first */
+    env2 = ims_env_from_pdn(s2, fallback, NULL);
+    g_assert_cmpint(env2->n_pcscf, ==, 2);
+    g_assert_cmpstr(env2->pcscf[1], ==, "10.8.8.9");
+    g_assert_cmpuint(env2->prefix, ==, 30);
+    g_assert_false(ims_env_equal(env, env2));
+    copy = ims_env_copy(env2);
+    g_assert_true(ims_env_equal(copy, env2));
+    copy->bearer = IMS_BEARER_EPDG;
+    g_assert_false(ims_env_equal(copy, env2));
+    /* a mask with holes: taken as a host */
+    env3 = ims_env_from_pdn(odd, fallback, NULL);
+    g_assert_cmpuint(env3->prefix, ==, 32);
+    /* no P-CSCF, no address, no settings */
+    g_assert_null(ims_env_from_pdn(s, NULL, &e));
+    g_assert_error(e, G_IO_ERROR, G_IO_ERROR_INVALID_DATA);
+    g_clear_error(&e);
+    g_assert_null(ims_env_from_pdn(dhcp, fallback, NULL));
+    /* an address oFono got by DHCP is not one to configure */
+    {
+        GVariant *dhcp_addr = pdn_settings("dhcp", "10.1.2.3", NULL, NULL);
+
+        g_assert_null(ims_env_from_pdn(dhcp_addr, fallback, NULL));
+        g_variant_unref(dhcp_addr);
+    }
+    g_assert_null(ims_env_from_pdn(NULL, fallback, NULL));
+    ims_env_free(env);
+    ims_env_free(env2);
+    ims_env_free(env3);
+    ims_env_free(copy);
+    g_variant_unref(s);
+    g_variant_unref(s2);
+    g_variant_unref(dhcp);
+    g_variant_unref(odd);
+}
+
+static void test_pani(void)
+{
+    ImsCell cell = { "204", "16", 0x1234, 0x0abcdef };
+    ImsCell nocell = { "", "", 0, 0 };
+    g_autofree char *wifi = ims_pani(IMS_BEARER_EPDG, &cell);
+    g_autofree char *lte = ims_pani(IMS_BEARER_LTE, &cell);
+    g_autofree char *bare = ims_pani(IMS_BEARER_LTE, NULL);
+    g_autofree char *bare2 = ims_pani(IMS_BEARER_LTE, &nocell);
+    g_autofree char *wide = NULL;
+
+    g_assert_cmpstr(wifi, ==, "IEEE-802.11");
+    /* MCC MNC, TAC in 4 hex digits, ECI in 7 */
+    g_assert_cmpstr(lte, ==, "3GPP-E-UTRAN-FDD; utran-cell-id-3gpp=2041612340ABCDEF");
+    g_assert_cmpstr(bare, ==, "3GPP-E-UTRAN-FDD");
+    g_assert_cmpstr(bare2, ==, "3GPP-E-UTRAN-FDD");
+    cell.tac = 0x12345;
+    cell.eci = 0x1abcdef0;
+    wide = ims_pani(IMS_BEARER_LTE, &cell);
+    g_assert_cmpstr(wide, ==, "3GPP-E-UTRAN-FDD; utran-cell-id-3gpp=204162345ABCDEF0");
 }
 
 static void test_frame(void)
@@ -207,6 +306,8 @@ int main(int argc, char **argv)
     g_test_add_func("/sec/vodafone", test_sec_vodafone);
     g_test_add_func("/sec/list", test_sec_list);
     g_test_add_func("/env/parse", test_env);
+    g_test_add_func("/env/pdn", test_env_pdn);
+    g_test_add_func("/env/pani", test_pani);
     g_test_add_func("/sip/frame", test_frame);
     g_test_add_func("/ids/derive", test_identities);
     return g_test_run();

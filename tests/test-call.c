@@ -28,6 +28,7 @@ static guint media_stops;
 const char *ims_reg_vip(ImsReg *r) { (void)r; return "10.0.0.2"; }
 guint16 ims_reg_port_us(ImsReg *r) { (void)r; return 5060; }
 const char *ims_reg_domain(ImsReg *r) { (void)r; return "ims.example.org"; }
+char *ims_reg_pani(ImsReg *r) { (void)r; return g_strdup("IEEE-802.11"); }
 const char *ims_reg_public_uri(ImsReg *r) { (void)r; return "sip:me@ims.example.org"; }
 char *ims_reg_contact(ImsReg *r) { (void)r; return g_strdup("<sip:me@10.0.0.2:5060>"); }
 char *ims_reg_route(ImsReg *r) { (void)r; return g_strdup("<sip:10.0.0.1:5060;lr>"); }

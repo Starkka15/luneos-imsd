@@ -15,13 +15,28 @@
 #define IMSD_MAX_PCSCF 4
 
 /* What luneos-vowifi publishes in /run/luneos-vowifi/ims.env */
+/* what the registration runs over: the ePDG tunnel over Wi-Fi, or the
+ * LTE IMS PDN */
+typedef enum {
+    IMS_BEARER_EPDG,
+    IMS_BEARER_LTE
+} ImsBearer;
+
 typedef struct {
-    char *vip;                      /* inner IPv4 address, bound by every socket */
+    ImsBearer bearer;
+    char *vip;                      /* our IMS IPv4 address, bound by every
+                                     * socket: the tunnel's inner one, or
+                                     * the PDN's */
     char *pcscf[IMSD_MAX_PCSCF];
     int n_pcscf;
+    /* the ePDG tunnel */
     char *local;                    /* outer (Wi-Fi) address */
     char *epdg;                     /* ePDG outer address */
     guint32 reqid;                  /* the tunnel CHILD_SA's reqid */
+    /* the LTE IMS PDN */
+    char *iface;
+    char *gateway;                  /* may be NULL */
+    guint prefix;                   /* of vip */
 } ImsEnv;
 
 ImsEnv *ims_env_load(const char *path, GError **error);
@@ -29,6 +44,23 @@ void ims_env_free(ImsEnv *env);
 gboolean ims_env_equal(const ImsEnv *a, const ImsEnv *b);
 /* Parse the KEY=VALUE text itself (exposed for the tests) */
 ImsEnv *ims_env_parse(const char *text, GError **error);
+/* the LTE IMS PDN from oFono's ConnectionContext Settings (a{sv}): an IPv4
+ * Interface and Address (Method static). The P-CSCFs are a ProxyCSCF list
+ * if the settings carry one, else pcscf. */
+ImsEnv *ims_env_from_pdn(GVariant *settings, const char *const *pcscf, GError **error);
+ImsEnv *ims_env_copy(const ImsEnv *env);
+
+/* the serving LTE cell, for P-Access-Network-Info */
+typedef struct {
+    char mcc[4];
+    char mnc[4];
+    guint tac;                      /* 16 bits */
+    guint eci;                      /* 28 bits */
+} ImsCell;
+
+/* P-Access-Network-Info's value (TS 24.229 7.2A.4): IEEE-802.11 over the
+ * ePDG, 3GPP-E-UTRAN-FDD with the cell (if known) over LTE */
+char *ims_pani(ImsBearer bearer, const ImsCell *cell);
 
 /* The SIM, from oFono */
 typedef struct {
@@ -194,16 +226,12 @@ const char *ims_reg_pcscf(ImsReg *reg);
 typedef void (*ImsRegSipFunc)(ImsReg *reg, void *msg, ImsTpKind kind,
                               const char *peer, guint16 peer_port,
                               guint16 local_port, gpointer user_data);
-/* what the registration runs over: the ePDG tunnel over Wi-Fi, or the
- * LTE IMS PDN */
-typedef enum {
-    IMS_BEARER_EPDG,
-    IMS_BEARER_LTE
-} ImsBearer;
-
 /* "iwlan" or "cellular", as oFono's IpMultimediaSystem names them */
 const char *ims_bearer_name(ImsBearer bearer);
 ImsBearer ims_reg_bearer(ImsReg *reg);
+/* the cell we are on, NULL when not known; and P-Access-Network-Info */
+void ims_reg_set_cell(ImsReg *reg, const ImsCell *cell);
+char *ims_reg_pani(ImsReg *reg);
 void ims_reg_set_voice(ImsReg *reg, gboolean voice);
 void ims_reg_set_sms(ImsReg *reg, gboolean sms);
 const char *ims_reg_modem(ImsReg *reg);

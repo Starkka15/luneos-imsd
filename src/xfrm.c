@@ -1,12 +1,13 @@
 /*
  * The IMS IPsec SAs to the P-CSCF (TS 33.203 7.1), over XFRM netlink
  *
- * Four transport-mode ESP SAs between the inner address and the P-CSCF. The
- * traffic already runs inside the ePDG tunnel, and Linux builds an outbound
- * bundle from a single policy, so every policy here carries two templates:
- * the transport SA to the P-CSCF, then the tunnel SA to the ePDG (by its
- * reqid). Inbound, the kernel checks the decapsulated path against the same
- * two templates.
+ * Four transport-mode ESP SAs between our address and the P-CSCF. Over
+ * the ePDG the traffic already runs inside its tunnel, and Linux builds an
+ * outbound bundle from a single policy, so every policy there carries two
+ * templates: the transport SA to the P-CSCF, then the tunnel SA to the
+ * ePDG (by its reqid). Inbound, the kernel checks the decapsulated path
+ * against the same two templates. Over the LTE IMS PDN (no tunnel reqid)
+ * a policy has the transport template alone.
  *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
@@ -236,6 +237,11 @@ static gboolean policy(ImsSaSet *set, gboolean add, gboolean out,
         p->action = XFRM_POLICY_ALLOW;
         p->share = XFRM_SHARE_ANY;
         tmpl(&t[0], src, dst, XFRM_MODE_TRANSPORT, reqid);
+        if (!set->tunnel_reqid) {
+            /* the LTE IMS PDN: no tunnel around it */
+            nl_attr(&m, XFRMA_TMPL, t, sizeof(t[0]));
+            return nl_talk(m.nh, error) >= 0;
+        }
         if (out)
             tmpl(&t[1], set->tunnel_local, set->tunnel_remote,
                  XFRM_MODE_TUNNEL, set->tunnel_reqid);

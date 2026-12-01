@@ -39,7 +39,6 @@
 #define MMTEL_ICSI "urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel"
 #define MMTEL_SERVICE "urn:urn-7:3gpp-service.ims.icsi.mmtel"
 #define CALL_ALLOW "INVITE, ACK, CANCEL, BYE, UPDATE, PRACK, NOTIFY, OPTIONS, INFO, REFER"
-#define PANI "IEEE-802.11"
 #define DTMF_TONE_MS 160
 #define DTMF_GAP_MS 80
 
@@ -574,8 +573,11 @@ static char *build_request(Call *c, const char *method, const char *ruri,
 
         g_string_append_printf(m, "Contact: %s\r\n", contact);
     }
-    if (strcmp(method, "ACK") && strcmp(method, "CANCEL"))
-        g_string_append(m, "P-Access-Network-Info: " PANI "\r\n");
+    if (strcmp(method, "ACK") && strcmp(method, "CANCEL")) {
+        g_autofree char *pani = ims_reg_pani(reg);
+
+        g_string_append_printf(m, "P-Access-Network-Info: %s\r\n", pani);
+    }
     {
         g_autofree char *sec = ims_reg_sec_agree_headers(reg);
 
@@ -1119,8 +1121,11 @@ static void invite_response(Call *c, int code, const char *sdp)
     g_string_append_printf(extra, "Contact: %s\r\nAllow: " CALL_ALLOW "\r\n", contact);
     if (code > 100 && code < 200 && c->reliable_18x)
         g_string_append_printf(extra, "Require: 100rel\r\nRSeq: %u\r\n", ++c->rseq);
-    if (code >= 200 && code < 300)
-        g_string_append(extra, "P-Access-Network-Info: " PANI "\r\n");
+    if (code >= 200 && code < 300) {
+        g_autofree char *pani = ims_reg_pani(c->calls->reg);
+
+        g_string_append_printf(extra, "P-Access-Network-Info: %s\r\n", pani);
+    }
     respond(c->calls, c->invite, code, local_tag(c), extra->str, sdp, c->kind,
             c->peer, c->peer_port, c->local_port);
     g_string_free(extra, TRUE);

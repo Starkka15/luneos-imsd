@@ -25,6 +25,7 @@ static GString *events;
 const char *ims_reg_vip(ImsReg *r) { (void)r; return "10.0.0.2"; }
 guint16 ims_reg_port_us(ImsReg *r) { (void)r; return 5060; }
 const char *ims_reg_domain(ImsReg *r) { (void)r; return "ims.example.org"; }
+char *ims_reg_pani(ImsReg *r) { (void)r; return g_strdup("IEEE-802.11"); }
 const char *ims_reg_public_uri(ImsReg *r) { (void)r; return "sip:me@ims.example.org"; }
 char *ims_reg_route(ImsReg *r) { (void)r; return g_strdup("<sip:10.0.0.1:5060;lr>"); }
 char *ims_reg_sec_agree_headers(ImsReg *r) { (void)r; return g_strdup(""); }

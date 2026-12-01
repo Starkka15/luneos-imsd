@@ -126,7 +126,11 @@ static char *build_message(ImsSms *sms, const char *ruri, const char *call_id,
                               "CSeq: 1 MESSAGE\r\n",
                            ims_reg_public_uri(reg), tag, ruri, call_id);
     g_string_append_printf(m, "P-Preferred-Identity: <%s>\r\n", ims_reg_public_uri(reg));
-    g_string_append(m, "P-Access-Network-Info: IEEE-802.11\r\n");
+    {
+        g_autofree char *pani = ims_reg_pani(reg);
+
+        g_string_append_printf(m, "P-Access-Network-Info: %s\r\n", pani);
+    }
     g_string_append(m, "Request-Disposition: no-fork\r\n");
     g_string_append(m, sec);
     g_string_append(m, "User-Agent: luneos-imsd/" IMSD_VERSION "\r\n");
