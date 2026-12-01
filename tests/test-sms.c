@@ -118,6 +118,29 @@ static void test_rp_address(void)
 }
 
 /* RP-DATA from the MS: MTI 0, MR, empty RP-OA, RP-DA the SC, RP-UD */
+/* oFono's SC address in each form RILs give it */
+static void test_rp_sc_number(void)
+{
+    static const struct { const char *in, *out; } t[] = {
+        { "+31654000000", "+31654000000" },
+        { " 0654000000 ", "0654000000" },
+        { "\"31654000000\",145", "+31654000000" },
+        { "\"+31654000000\",145", "+31654000000" },
+        { "\"31654000000\" , 145", "+31654000000" },
+        { "\"0654000000\",129", "0654000000" },
+        { "\"31654000000\"", "31654000000" },
+        { "\"31654000000\",", "31654000000" },
+    };
+
+    for (gsize i = 0; i < G_N_ELEMENTS(t); i++) {
+        g_autofree char *n = ims_rp_sc_number(t[i].in);
+
+        g_assert_cmpstr(n, ==, t[i].out);
+    }
+    g_assert_null(ims_rp_sc_number("\"31654000000"));
+    g_assert_null(ims_rp_sc_number(NULL));
+}
+
 static void test_rp_data_ms(void)
 {
     static const guint8 tpdu[] = { 0x01, 0x05, 0x0b, 0x91, 0x13, 0x26, 0x11, 0x11, 0x11,
@@ -416,6 +439,27 @@ static guint8 rp_mr_of_last(void)
     return ((const guint8 *)g_bytes_get_data(b, NULL))[1];
 }
 
+/* the SC as some RILs give it, in +CSCA's form: the same MESSAGE */
+static void test_sms_send_csca(void)
+{
+    ImsSms *sms = setup();
+    g_autofree char *head = NULL;
+    g_autoptr(GBytes) body = NULL;
+    const guint8 *b;
+    static const guint8 sc[] = { 0x07, 0x91, 0x13, 0x56, 0x04, 0x00, 0x00, 0xf0 };
+
+    g_assert_true(ims_sms_send(sms, "\"31654000000\",145", submit, sizeof(submit),
+                               NULL, NULL, NULL));
+    head = sent_head(0);
+    g_assert_true(g_str_has_prefix(head,
+                  "MESSAGE sip:+31654000000@ims.example.org;user=phone SIP/2.0\r\n"));
+    g_assert_null(strstr(head, "\r\nIn-Reply-To: "));
+    body = sent_body(0);
+    b = g_bytes_get_data(body, NULL);
+    g_assert_cmpmem(b + 3, sizeof(sc), sc, sizeof(sc));
+    teardown(sms);
+}
+
 /* the MESSAGE refused, or the SC's RP-ERROR: failed */
 static void test_sms_send_fails(void)
 {
@@ -597,6 +641,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     parser_init();
     g_test_add_func("/rp/address", test_rp_address);
+    g_test_add_func("/rp/sc-number", test_rp_sc_number);
     g_test_add_func("/rp/data-ms", test_rp_data_ms);
     g_test_add_func("/rp/ack-error-ms", test_rp_ack_error_ms);
     g_test_add_func("/rp/parse-data-n", test_rp_parse_data_n);
@@ -606,6 +651,7 @@ int main(int argc, char **argv)
     g_test_add_func("/sms/send-refused-here", test_sms_send_refused_here);
     g_test_add_func("/sms/send-timeout", test_sms_send_timeout);
     g_test_add_func("/sms/send-psi", test_sms_send_psi);
+    g_test_add_func("/sms/send-csca", test_sms_send_csca);
     g_test_add_func("/sms/receive", test_sms_receive);
     g_test_add_func("/sms/receive-refused", test_sms_receive_refused);
     g_test_add_func("/sms/status-report", test_sms_status_report);

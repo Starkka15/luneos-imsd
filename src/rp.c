@@ -7,10 +7,45 @@
  */
 #include "imsd.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define RP_UD_IEI 0x41                 /* RP-User Data in RP-ACK / RP-ERROR */
 #define ADDR_MAX_DIGITS 20             /* 8.2.5.1: up to 11 octets */
+
+/* The SC address as oFono's MessageManager gives it: "+316...", digits, or,
+ * from RILs that hand up the AT form, +CSCA's "<number>",<type> (TS 27.005
+ * 3.3.1; type 145 is international). Returns "+digits" or the digits as given. */
+char *ims_rp_sc_number(const char *raw)
+{
+    const char *p, *q;
+    char *num, *end = NULL;
+    long type;
+
+    if (!raw)
+        return NULL;
+    while (g_ascii_isspace(*raw))
+        raw++;
+    if (*raw != '"')
+        return g_strstrip(g_strdup(raw));
+    p = raw + 1;
+    q = strchr(p, '"');
+    if (!q)
+        return NULL;
+    num = g_strndup(p, (gsize)(q - p));
+    for (q++; g_ascii_isspace(*q); q++)
+        ;
+    if (*q == ',') {
+        type = strtol(q + 1, &end, 10);
+        if (type == 145 && end != q + 1 && num[0] != '+') {
+            char *intl = g_strconcat("+", num, NULL);
+
+            g_free(num);
+            num = intl;
+        }
+    }
+    return num;
+}
 
 GBytes *ims_rp_address(const char *number, GError **error)
 {

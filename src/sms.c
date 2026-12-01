@@ -206,6 +206,7 @@ gboolean ims_sms_send(ImsSms *sms, const char *smsc, const guint8 *tpdu, gsize l
 {
     g_autofree guint8 *submit = NULL;
     g_autofree char *ruri = NULL;
+    g_autofree char *sc = ims_rp_sc_number(smsc);
     g_autoptr(GBytes) rp = NULL;
     Outgoing *o;
 
@@ -220,10 +221,10 @@ gboolean ims_sms_send(ImsSms *sms, const char *smsc, const guint8 *tpdu, gsize l
     /* TP-MR, TS 23.040 9.2.3.6: ours, one more for each message */
     submit = g_memdup2(tpdu, len);
     submit[1] = sms->tp_mr++;
-    rp = ims_rp_data_ms(sms->rp_mr, smsc, submit, len, error);
+    rp = ims_rp_data_ms(sms->rp_mr, sc, submit, len, error);
     if (!rp)
         return FALSE;
-    ruri = sc_uri(sms, smsc);
+    ruri = sc_uri(sms, sc);
     o = g_new0(Outgoing, 1);
     o->sms = sms;
     o->rp_mr = sms->rp_mr;

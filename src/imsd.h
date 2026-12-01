@@ -418,6 +418,9 @@ typedef struct {
     int cause;                        /* RP-ERROR: RP-Cause, else -1 */
 } ImsRp;
 
+/* the SC address as oFono gives it, "+digits", digits or +CSCA's "<n>",<type>,
+ * as "+digits" or digits; NULL if it has no closing quote */
+char *ims_rp_sc_number(const char *raw);
 /* the SC address (+E.164 or national digits) as length, TOA, BCD */
 GBytes *ims_rp_address(const char *number, GError **error);
 /* and back: "+316..." or the digits; NULL if malformed */
