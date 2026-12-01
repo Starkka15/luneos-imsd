@@ -12,6 +12,8 @@ IMS PDN through oFono, and does the IMS side on the host:
 - registration, refresh before expiry, de-registration on stop
   (TS 24.229 5.1.1), with a back-off and a stop after two rejections so a
   misconfiguration cannot get the SIM barred
+- in airplane mode (radio off, Wi-Fi on): the SIM of a powered modem is
+  used whether or not the modem is online
 - voice calls: dial, answer, hang up, DTMF, AMR-WB/AMR media,
   hold and resume, a waiting call, swapping between two calls, and
   conference calls (TS 24.147 / RFC 4579) with a party dropped on its own;
@@ -45,7 +47,7 @@ The tunnel is described by `/run/luneos-vowifi/ims.env`, written by the
 
     meson setup build && ninja -C build && meson test -C build
 
-Needs GLib 2.66+ and libosip2.
+Needs GLib 2.66+ and libosip2; the `ofono` test also needs dbus-daemon.
 
 ## Status
 

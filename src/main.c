@@ -509,7 +509,7 @@ int main(int argc, char **argv)
     GOptionContext *ctx;
     GOptionEntry entries[] = {
         { "modem", 'm', 0, G_OPTION_ARG_STRING, &modem,
-          "oFono modem path (default: the first online modem)", "PATH" },
+          "oFono modem path (default: the first powered modem with a ready SIM)", "PATH" },
         { "env", 'e', 0, G_OPTION_ARG_FILENAME, &d.env_path,
           "tunnel description from luneos-vowifi", "FILE" },
         { "voice", 0, 0, G_OPTION_ARG_NONE, &voice,

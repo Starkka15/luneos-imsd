@@ -36,6 +36,31 @@ static char *dict_str(GVariant *dict, const char *key)
     return NULL;
 }
 
+/* A powered modem's SIM that oFono has read, as luneos-vowifi picks it, so
+ * both use the same SIM. The modem need not be online: in airplane mode
+ * the radio is off but the SIM still answers, and EAP-AKA through oFono
+ * worked that way on the Galaxy A3 (2015). */
+static gboolean sim_ready(GDBusConnection *bus, const char *path)
+{
+    GVariant *sp = props(bus, path, "org.ofono.SimManager", NULL);
+    gboolean present = FALSE, ready;
+    char *imsi, *mcc, *mnc;
+
+    if (!sp)
+        return FALSE;
+    if (!g_variant_lookup(sp, "Present", "b", &present))
+        present = FALSE;
+    imsi = dict_str(sp, "SubscriberIdentity");
+    mcc = dict_str(sp, "MobileCountryCode");
+    mnc = dict_str(sp, "MobileNetworkCode");
+    ready = present && imsi && mcc && mnc;
+    g_free(imsi);
+    g_free(mcc);
+    g_free(mnc);
+    g_variant_unref(sp);
+    return ready;
+}
+
 static char *first_modem(GDBusConnection *bus, GError **error)
 {
     GVariant *r = g_dbus_connection_call_sync(bus, OFONO, "/", "org.ofono.Manager",
@@ -51,16 +76,20 @@ static char *first_modem(GDBusConnection *bus, GError **error)
     if (!r)
         return NULL;
     g_variant_get(r, "(a(oa{sv}))", &it);
-    while (!found && g_variant_iter_loop(it, "(&o@a{sv})", &path, &mp)) {
-        gboolean online = FALSE;
+    /* iter_next: iter_loop leaks the last value when the loop stops early */
+    while (!found && g_variant_iter_next(it, "(&o@a{sv})", &path, &mp)) {
+        gboolean powered = FALSE;
 
-        if (g_variant_lookup(mp, "Online", "b", &online) && online)
+        if (g_variant_lookup(mp, "Powered", "b", &powered) && powered &&
+            sim_ready(bus, path))
             found = g_strdup(path);
+        g_variant_unref(mp);
     }
     g_variant_iter_free(it);
     g_variant_unref(r);
     if (!found)
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "no online modem");
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                    "no powered modem with a ready SIM");
     return found;
 }
 
@@ -100,11 +129,12 @@ ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error)
     if (!apps)
         goto fail;
     g_variant_get(apps, "(a{oa{sv}})", &it);
-    while (!sim->usim && g_variant_iter_loop(it, "{&o@a{sv}}", &path, &ap)) {
+    while (!sim->usim && g_variant_iter_next(it, "{&o@a{sv}}", &path, &ap)) {
         const char *type = NULL;
 
         if (g_variant_lookup(ap, "Type", "&s", &type) && !g_strcmp0(type, "Umts"))
             sim->usim = g_strdup(path);
+        g_variant_unref(ap);
     }
     g_variant_iter_free(it);
     g_variant_unref(apps);

@@ -88,6 +88,12 @@ test_call = executable('test-call', 'tests/test-call.c', 'src/call.c',
   include_directories : include_directories('src'))
 test('call', test_call)
 
+# the SIM through a fake oFono on a private bus (needs dbus-daemon)
+test_ofono = executable('test-ofono', 'tests/test-ofono.c', 'src/ofono.c',
+  link_with : core, dependencies : [glib, gio],
+  include_directories : include_directories('src'))
+test('ofono', test_ofono)
+
 # the canceller against a simulated echo: needs webrtc-audio-processing
 if apm.found()
   test_aec = executable('test-aec', 'tests/test-aec.c',
