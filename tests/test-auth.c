@@ -6,6 +6,11 @@
  */
 #include "imsd.h"
 
+#include <arpa/inet.h>
+#include <linux/fib_rules.h>
+#include <linux/rtnetlink.h>
+#include <net/if.h>
+
 #include <string.h>
 
 static void test_digest_rfc2617(void)
@@ -296,6 +301,236 @@ static void test_identities(void)
     g_assert_null(ims_instance_urn(&sim));
 }
 
+/* ------------------------------------------------- rtnetlink requests */
+
+
+/* the attribute of type in a request whose fixed header is hdr_len long */
+static const void *rt_attr(const guint8 *buf, gsize hdr_len, guint16 type, gsize *len)
+{
+    const struct nlmsghdr *nh = (const void *)buf;
+    gsize at = NLMSG_ALIGN(NLMSG_LENGTH(hdr_len));
+
+    while (at + sizeof(struct rtattr) <= nh->nlmsg_len) {
+        const struct rtattr *a = (const void *)(buf + at);
+
+        if (a->rta_type == type) {
+            *len = RTA_PAYLOAD(a);
+            return RTA_DATA(a);
+        }
+        at += RTA_ALIGN(a->rta_len);
+    }
+    return NULL;
+}
+
+static guint32 rt_u32(const guint8 *buf, gsize hdr_len, guint16 type)
+{
+    gsize len = 0;
+    const void *v = rt_attr(buf, hdr_len, type, &len);
+    guint32 r;
+
+    g_assert_nonnull(v);
+    g_assert_cmpuint(len, ==, 4);
+    memcpy(&r, v, 4);
+    return r;
+}
+
+static char *rt_ip4(const guint8 *buf, gsize hdr_len, guint16 type)
+{
+    gsize len = 0;
+    const void *v = rt_attr(buf, hdr_len, type, &len);
+    char s[INET_ADDRSTRLEN];
+
+    if (!v)
+        return NULL;
+    g_assert_cmpuint(len, ==, 4);
+    return g_strdup(inet_ntop(AF_INET, v, s, sizeof(s)));
+}
+
+static void test_rtnl(void)
+{
+    guint8 buf[512] __attribute__((aligned(4)));
+    const struct nlmsghdr *nh = (const void *)buf;
+    gsize n;
+
+    n = ims_rtnl_link_up(buf, sizeof(buf), 7);
+    g_assert_cmpuint(n, ==, nh->nlmsg_len);
+    g_assert_cmpuint(nh->nlmsg_type, ==, RTM_NEWLINK);
+    g_assert_cmpuint(nh->nlmsg_flags & (NLM_F_REQUEST | NLM_F_ACK), ==,
+                     NLM_F_REQUEST | NLM_F_ACK);
+    {
+        const struct ifinfomsg *i = NLMSG_DATA(nh);
+
+        g_assert_cmpint(i->ifi_index, ==, 7);
+        g_assert_cmpuint(i->ifi_flags & IFF_UP, ==, IFF_UP);
+        g_assert_cmpuint(i->ifi_change & IFF_UP, ==, IFF_UP);
+    }
+
+    n = ims_rtnl_addr(buf, sizeof(buf), TRUE, 7, "10.1.2.3", 24);
+    g_assert_cmpuint(n, >, 0);
+    g_assert_cmpuint(nh->nlmsg_type, ==, RTM_NEWADDR);
+    g_assert_cmpuint(nh->nlmsg_flags & NLM_F_CREATE, ==, NLM_F_CREATE);
+    {
+        const struct ifaddrmsg *a = NLMSG_DATA(nh);
+        g_autofree char *local = rt_ip4(buf, sizeof(*a), IFA_LOCAL);
+        g_autofree char *addr = rt_ip4(buf, sizeof(*a), IFA_ADDRESS);
+
+        g_assert_cmpuint(a->ifa_family, ==, AF_INET);
+        g_assert_cmpuint(a->ifa_prefixlen, ==, 24);
+        g_assert_cmpuint(a->ifa_index, ==, 7);
+        g_assert_cmpstr(local, ==, "10.1.2.3");
+        g_assert_cmpstr(addr, ==, "10.1.2.3");
+    }
+    n = ims_rtnl_addr(buf, sizeof(buf), FALSE, 7, "10.1.2.3", 24);
+    g_assert_cmpuint(nh->nlmsg_type, ==, RTM_DELADDR);
+    g_assert_cmpuint(nh->nlmsg_flags & NLM_F_CREATE, ==, 0);
+    g_assert_cmpuint(ims_rtnl_addr(buf, sizeof(buf), TRUE, 7, "fe80::1", 24), ==, 0);
+    g_assert_cmpuint(ims_rtnl_rule(buf, sizeof(buf), TRUE, "fe80::1", 1771, 1771), ==, 0);
+    g_assert_cmpuint(ims_rtnl_addr(buf, sizeof(buf), TRUE, 7, "10.1.2.3", 33), ==, 0);
+
+    n = ims_rtnl_rule(buf, sizeof(buf), TRUE, "10.1.2.3", 1771, 1771);
+    g_assert_cmpuint(n, >, 0);
+    g_assert_cmpuint(nh->nlmsg_type, ==, RTM_NEWRULE);
+    {
+        const struct fib_rule_hdr *r = NLMSG_DATA(nh);
+        g_autofree char *src = rt_ip4(buf, sizeof(*r), FRA_SRC);
+
+        g_assert_cmpuint(r->family, ==, AF_INET);
+        g_assert_cmpuint(r->src_len, ==, 32);
+        g_assert_cmpuint(r->action, ==, FR_ACT_TO_TBL);
+        g_assert_cmpstr(src, ==, "10.1.2.3");
+        g_assert_cmpuint(rt_u32(buf, sizeof(*r), FRA_TABLE), ==, 1771);
+        g_assert_cmpuint(rt_u32(buf, sizeof(*r), FRA_PRIORITY), ==, 1771);
+    }
+    ims_rtnl_rule(buf, sizeof(buf), FALSE, "10.1.2.3", 1771, 1771);
+    g_assert_cmpuint(nh->nlmsg_type, ==, RTM_DELRULE);
+
+    n = ims_rtnl_default_route(buf, sizeof(buf), TRUE, 7, "10.1.2.1", "10.1.2.3", 1771);
+    g_assert_cmpuint(n, >, 0);
+    g_assert_cmpuint(nh->nlmsg_type, ==, RTM_NEWROUTE);
+    {
+        const struct rtmsg *r = NLMSG_DATA(nh);
+        g_autofree char *gw = rt_ip4(buf, sizeof(*r), RTA_GATEWAY);
+        g_autofree char *src = rt_ip4(buf, sizeof(*r), RTA_PREFSRC);
+
+        g_assert_cmpuint(r->rtm_family, ==, AF_INET);
+        g_assert_cmpuint(r->rtm_dst_len, ==, 0);
+        g_assert_cmpuint(r->rtm_scope, ==, RT_SCOPE_UNIVERSE);
+        g_assert_cmpstr(gw, ==, "10.1.2.1");
+        g_assert_cmpstr(src, ==, "10.1.2.3");
+        g_assert_cmpuint(rt_u32(buf, sizeof(*r), RTA_TABLE), ==, 1771);
+        g_assert_cmpuint(rt_u32(buf, sizeof(*r), RTA_OIF), ==, 7);
+    }
+    /* no gateway: a route on the link */
+    ims_rtnl_default_route(buf, sizeof(buf), TRUE, 7, NULL, "10.1.2.3", 1771);
+    {
+        const struct rtmsg *r = NLMSG_DATA(nh);
+        g_autofree char *gw = rt_ip4(buf, sizeof(*r), RTA_GATEWAY);
+
+        g_assert_cmpuint(r->rtm_scope, ==, RT_SCOPE_LINK);
+        g_assert_null(gw);
+    }
+    /* too small a buffer */
+    g_assert_cmpuint(ims_rtnl_default_route(buf, 40, TRUE, 7, "10.1.2.1", "10.1.2.3",
+                                            1771), ==, 0);
+    g_assert_cmpuint(ims_rtnl_link_up(buf, 8, 7), ==, 0);
+}
+
+static GVariant *netreg(const char *status, const char *tech, const char *mnc)
+{
+    GVariantBuilder b;
+
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&b, "{sv}", "Status", g_variant_new_string(status));
+    g_variant_builder_add(&b, "{sv}", "Technology", g_variant_new_string(tech));
+    g_variant_builder_add(&b, "{sv}", "MobileCountryCode", g_variant_new_string("204"));
+    g_variant_builder_add(&b, "{sv}", "MobileNetworkCode", g_variant_new_string(mnc));
+    g_variant_builder_add(&b, "{sv}", "LocationAreaCode", g_variant_new_uint16(0x1234));
+    g_variant_builder_add(&b, "{sv}", "CellId", g_variant_new_uint32(0x0abcdef));
+    return g_variant_ref_sink(g_variant_builder_end(&b));
+}
+
+static void test_cell(void)
+{
+    static const struct { const char *status, *tech, *mnc; gboolean ok; } t[] = {
+        { "registered", "lte", "16", TRUE },
+        { "roaming", "lte", "016", TRUE },
+        { "registered", "umts", "16", FALSE },
+        { "searching", "lte", "16", FALSE },
+        { "registered", "lte", "1", FALSE },
+        { "registered", "lte", "1234", FALSE },
+    };
+    ImsCell cell;
+
+    for (gsize i = 0; i < G_N_ELEMENTS(t); i++) {
+        GVariant *p = netreg(t[i].status, t[i].tech, t[i].mnc);
+
+        g_assert_cmpint(ims_cell_from_netreg(p, &cell), ==, t[i].ok);
+        if (t[i].ok) {
+            g_assert_cmpstr(cell.mcc, ==, "204");
+            g_assert_cmpstr(cell.mnc, ==, t[i].mnc);
+            g_assert_cmpuint(cell.tac, ==, 0x1234);
+            g_assert_cmpuint(cell.eci, ==, 0x0abcdef);
+        }
+        g_variant_unref(p);
+    }
+    g_assert_false(ims_cell_from_netreg(NULL, &cell));
+    /* without the cell id */
+    {
+        GVariant *p = g_variant_ref_sink(g_variant_new_parsed(
+            "{'Status': <'registered'>, 'Technology': <'lte'>, "
+            "'MobileCountryCode': <'204'>, 'MobileNetworkCode': <'16'>, "
+            "'LocationAreaCode': <uint16 1>}"));
+
+        g_assert_false(ims_cell_from_netreg(p, &cell));
+        g_variant_unref(p);
+    }
+}
+
+static void test_pdn_find(void)
+{
+    GVariant *ctxs = g_variant_ref_sink(g_variant_new_parsed(
+        "[(objectpath '/m/context1', {'Type': <'internet'>, 'Active': <true>}),"
+        " (objectpath '/m/context2', {'Type': <'ims'>, 'Active': <true>,"
+        "   'Settings': <{'Interface': <'rmnet1'>}>}),"
+        " (objectpath '/m/context3', {'Type': <'ims'>, 'Active': <false>})]"));
+    GVariant *none = g_variant_ref_sink(g_variant_new_parsed(
+        "[(objectpath '/m/context1', {'Type': <'internet'>})]"));
+    GVariant *bare = g_variant_ref_sink(g_variant_new_parsed(
+        "[(objectpath '/m/context4', {'Type': <'ims'>})]"));
+    g_autofree char *path = NULL, *path2 = NULL, *path3 = NULL;
+    gboolean active = FALSE;
+    GVariant *settings = NULL;
+    const char *iface = NULL;
+
+    g_assert_true(ims_pdn_find(ctxs, &path, &active, &settings));
+    g_assert_cmpstr(path, ==, "/m/context2");
+    g_assert_true(active);
+    g_assert_nonnull(settings);
+    g_assert_true(g_variant_lookup(settings, "Interface", "&s", &iface));
+    g_assert_cmpstr(iface, ==, "rmnet1");
+    g_variant_unref(settings);
+    g_assert_false(ims_pdn_find(none, &path2, &active, &settings));
+    g_assert_null(path2);
+    g_assert_true(ims_pdn_find(bare, &path3, &active, &settings));
+    g_assert_cmpstr(path3, ==, "/m/context4");
+    g_assert_false(active);
+    g_assert_null(settings);
+    g_variant_unref(ctxs);
+    g_variant_unref(none);
+    g_variant_unref(bare);
+}
+
+static void test_bearer_choose(void)
+{
+    ImsEnv e = { .bearer = IMS_BEARER_EPDG }, l = { .bearer = IMS_BEARER_LTE };
+
+    g_assert_true(ims_bearer_choose(&e, &l, FALSE) == &e);
+    g_assert_true(ims_bearer_choose(&e, &l, TRUE) == &l);
+    g_assert_true(ims_bearer_choose(NULL, &l, FALSE) == &l);
+    g_assert_true(ims_bearer_choose(&e, NULL, TRUE) == &e);
+    g_assert_null(ims_bearer_choose(NULL, NULL, TRUE));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -308,6 +543,10 @@ int main(int argc, char **argv)
     g_test_add_func("/env/parse", test_env);
     g_test_add_func("/env/pdn", test_env_pdn);
     g_test_add_func("/env/pani", test_pani);
+    g_test_add_func("/env/rtnl", test_rtnl);
+    g_test_add_func("/env/cell", test_cell);
+    g_test_add_func("/env/pdn-find", test_pdn_find);
+    g_test_add_func("/env/bearer-choose", test_bearer_choose);
     g_test_add_func("/sip/frame", test_frame);
     g_test_add_func("/ids/derive", test_identities);
     return g_test_run();

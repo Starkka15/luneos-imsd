@@ -50,6 +50,20 @@ ImsEnv *ims_env_parse(const char *text, GError **error);
 ImsEnv *ims_env_from_pdn(GVariant *settings, const char *const *pcscf, GError **error);
 ImsEnv *ims_env_copy(const ImsEnv *env);
 
+/* the LTE IMS PDN's interface: link up, address, a source rule and a
+ * default route in imsd's own table; and undone */
+gboolean ims_netcfg_up(const ImsEnv *env, GError **error);
+void ims_netcfg_down(const ImsEnv *env);
+/* the rtnetlink requests, exposed for the tests; 0 if they do not fit or
+ * an address is not IPv4 */
+gsize ims_rtnl_link_up(guint8 *buf, gsize size, int ifindex);
+gsize ims_rtnl_addr(guint8 *buf, gsize size, gboolean add, int ifindex, const char *addr,
+                    guint prefix);
+gsize ims_rtnl_rule(guint8 *buf, gsize size, gboolean add, const char *from, guint32 table,
+                    guint32 priority);
+gsize ims_rtnl_default_route(guint8 *buf, gsize size, gboolean add, int ifindex,
+                             const char *gateway, const char *src, guint32 table);
+
 /* the serving LTE cell, for P-Access-Network-Info */
 typedef struct {
     char mcc[4];
@@ -61,6 +75,27 @@ typedef struct {
 /* P-Access-Network-Info's value (TS 24.229 7.2A.4): IEEE-802.11 over the
  * ePDG, 3GPP-E-UTRAN-FDD with the cell (if known) over LTE */
 char *ims_pani(ImsBearer bearer, const ImsCell *cell);
+/* oFono's NetworkRegistration properties: the cell, if registered on LTE
+ * (LocationAreaCode is the TAC there) */
+gboolean ims_cell_from_netreg(GVariant *props, ImsCell *cell);
+/* ConnectionManager.GetContexts' a(oa{sv}): the first context of Type
+ * "ims", with whether it is active and its Settings (a{sv}, to unref) */
+gboolean ims_pdn_find(GVariant *contexts, char **path, gboolean *active,
+                      GVariant **settings);
+/* the environment to register in: either there is, the LTE PDN first if
+ * prefer_lte, else the ePDG; NULL for none */
+const ImsEnv *ims_bearer_choose(const ImsEnv *epdg, const ImsEnv *lte, gboolean prefer_lte);
+
+/* the LTE IMS PDN through oFono: changed runs with the environment once
+ * it is up (its interface set up) and with NULL when it goes; cell_changed
+ * with the LTE cell or NULL off LTE */
+typedef struct _ImsPdn ImsPdn;
+typedef void (*ImsPdnFunc)(ImsPdn *pdn, const ImsEnv *env, gpointer user_data);
+typedef void (*ImsPdnCellFunc)(ImsPdn *pdn, const ImsCell *cell, gpointer user_data);
+ImsPdn *ims_pdn_new(GDBusConnection *bus, const char *modem, const char *apn,
+                    const char *const *pcscf, ImsPdnFunc changed,
+                    ImsPdnCellFunc cell_changed, gpointer user_data);
+void ims_pdn_free(ImsPdn *pdn);
 
 /* The SIM, from oFono */
 typedef struct {

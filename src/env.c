@@ -162,6 +162,68 @@ ImsEnv *ims_env_from_pdn(GVariant *settings, const char *const *pcscf, GError **
     return env;
 }
 
+gboolean ims_cell_from_netreg(GVariant *props, ImsCell *cell)
+{
+    const char *status = NULL, *tech = NULL, *mcc = NULL, *mnc = NULL;
+    guint16 tac = 0;
+    guint32 eci = 0;
+
+    memset(cell, 0, sizeof(*cell));
+    if (!props)
+        return FALSE;
+    g_variant_lookup(props, "Status", "&s", &status);
+    g_variant_lookup(props, "Technology", "&s", &tech);
+    g_variant_lookup(props, "MobileCountryCode", "&s", &mcc);
+    g_variant_lookup(props, "MobileNetworkCode", "&s", &mnc);
+    if ((g_strcmp0(status, "registered") && g_strcmp0(status, "roaming")) ||
+        g_strcmp0(tech, "lte") || !mcc || strlen(mcc) != 3 || !mnc ||
+        strlen(mnc) < 2 || strlen(mnc) > 3 ||
+        !g_variant_lookup(props, "LocationAreaCode", "q", &tac) ||
+        !g_variant_lookup(props, "CellId", "u", &eci))
+        return FALSE;
+    memcpy(cell->mcc, mcc, 4);
+    g_strlcpy(cell->mnc, mnc, sizeof(cell->mnc));
+    cell->tac = tac;
+    cell->eci = eci;
+    return TRUE;
+}
+
+gboolean ims_pdn_find(GVariant *contexts, char **path, gboolean *active,
+                      GVariant **settings)
+{
+    GVariantIter it;
+    const char *p;
+    GVariant *props;
+
+    *path = NULL;
+    *active = FALSE;
+    *settings = NULL;
+    if (!contexts)
+        return FALSE;
+    g_variant_iter_init(&it, contexts);
+    while (g_variant_iter_next(&it, "(&o@a{sv})", &p, &props)) {
+        const char *type = NULL;
+
+        g_variant_lookup(props, "Type", "&s", &type);
+        if (!g_strcmp0(type, "ims")) {
+            *path = g_strdup(p);
+            g_variant_lookup(props, "Active", "b", active);
+            *settings = g_variant_lookup_value(props, "Settings", G_VARIANT_TYPE("a{sv}"));
+            g_variant_unref(props);
+            return TRUE;
+        }
+        g_variant_unref(props);
+    }
+    return FALSE;
+}
+
+const ImsEnv *ims_bearer_choose(const ImsEnv *epdg, const ImsEnv *lte, gboolean prefer_lte)
+{
+    if (prefer_lte)
+        return lte ? lte : epdg;
+    return epdg ? epdg : lte;
+}
+
 char *ims_pani(ImsBearer bearer, const ImsCell *cell)
 {
     if (bearer != IMS_BEARER_LTE)

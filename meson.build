@@ -19,11 +19,11 @@ apm = dependency('webrtc-audio-processing-1', required : get_option('aec'))
 aec_args = apm.found() ? ['-DHAVE_WEBRTC_APM'] : []
 aec = static_library('imsdaec', 'src/aec.cc', cpp_args : aec_args, dependencies : apm)
 
-core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c', 'src/rp.c',
+core = static_library('imsdcore', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c', 'src/rp.c', 'src/netcfg.c',
   dependencies : [glib, gio])
 
 executable('luneos-imsd',
-  'src/main.c', 'src/ofono.c', 'src/reg.c', 'src/sms.c', 'src/transport.c', 'src/xfrm.c',
+  'src/main.c', 'src/ofono.c', 'src/pdn.c', 'src/reg.c', 'src/sms.c', 'src/transport.c', 'src/xfrm.c',
   'src/call.c', 'src/media.c', 'src/audiod.c',
   link_with : [core, aec],
   dependencies : [glib, gio, giounix, osip, gst, ls2],

@@ -1,9 +1,11 @@
 /*
  * luneos-imsd: IMS client for modems that do no IMS themselves
  *
- * Follows /run/luneos-vowifi/ims.env (the ePDG tunnel from luneos-vowifi),
- * registers to the operator's IMS over it, and publishes the registration
- * on the system bus as org.webosports.Ims.
+ * Follows /run/luneos-vowifi/ims.env (the ePDG tunnel from luneos-vowifi)
+ * and, with --lte, the LTE IMS PDN through oFono; registers to the
+ * operator's IMS over one of them (Wi-Fi first unless --prefer-lte), again
+ * over the other when the one goes, and publishes the registration on the
+ * system bus as org.webosports.Ims.
  *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
@@ -69,7 +71,11 @@ typedef struct {
     ImsSms *sms;
     guint sms_obj;
     char *env_path;
-    ImsEnv *env;
+    ImsEnv *env;                      /* the ePDG tunnel's */
+    ImsEnv *lte;                      /* the LTE IMS PDN's */
+    ImsEnv *current;                  /* the one registered over */
+    gboolean prefer_lte;
+    ImsPdn *pdn;
     guint reg_obj;
     gboolean stopping;
 } Imsd;
@@ -378,6 +384,44 @@ static void state_changed(ImsReg *reg, ImsRegState state, gpointer data)
                                   NULL);
 }
 
+/* register over the bearer to use now; a switch is a new registration */
+static void choose_bearer(Imsd *d)
+{
+    const ImsEnv *want = ims_bearer_choose(d->env, d->lte, d->prefer_lte);
+
+    if (d->stopping || ims_env_equal(want, d->current))
+        return;
+    ims_env_free(d->current);
+    d->current = want ? ims_env_copy(want) : NULL;
+    if (!want) {
+        g_message("no bearer for IMS");
+        ims_reg_abandon(d->reg);
+        return;
+    }
+    g_message("registering over %s: address %s, %d P-CSCF(s)",
+              want->bearer == IMS_BEARER_LTE ? "the LTE IMS PDN" : "the ePDG",
+              want->vip, want->n_pcscf);
+    ims_reg_start(d->reg, d->current);
+}
+
+static void pdn_changed(ImsPdn *pdn, const ImsEnv *env, gpointer data)
+{
+    Imsd *d = data;
+
+    (void)pdn;
+    ims_env_free(d->lte);
+    d->lte = env ? ims_env_copy(env) : NULL;
+    choose_bearer(d);
+}
+
+static void cell_changed(ImsPdn *pdn, const ImsCell *cell, gpointer data)
+{
+    Imsd *d = data;
+
+    (void)pdn;
+    ims_reg_set_cell(d->reg, cell);
+}
+
 static void check_env(Imsd *d)
 {
     GError *error = NULL;
@@ -391,7 +435,7 @@ static void check_env(Imsd *d)
             g_message("tunnel gone (%s)", error->message);
             ims_env_free(d->env);
             d->env = NULL;
-            ims_reg_abandon(d->reg);
+            choose_bearer(d);
         }
         g_clear_error(&error);
         return;
@@ -404,7 +448,7 @@ static void check_env(Imsd *d)
               d->env ? "changed" : "up", env->vip, env->n_pcscf);
     ims_env_free(d->env);
     d->env = env;
-    ims_reg_start(d->reg, env);
+    choose_bearer(d);
 }
 
 static gboolean poll_env(gpointer data)
@@ -446,8 +490,9 @@ int main(int argc, char **argv)
     Imsd d = { 0 };
     g_autofree char *modem = NULL;
     gboolean voice = FALSE;
-    g_autofree char *factory = NULL, *sms_psi = NULL;
-    gboolean sms = FALSE;
+    g_autofree char *factory = NULL, *sms_psi = NULL, *apn = NULL;
+    g_auto(GStrv) pcscf = NULL;
+    gboolean sms = FALSE, lte = FALSE;
     GError *error = NULL;
     GDBusNodeInfo *info;
     GOptionContext *ctx;
@@ -464,6 +509,14 @@ int main(int argc, char **argv)
           "register for SMS over IP and handle SMS", NULL },
         { "sms-psi", 0, 0, G_OPTION_ARG_STRING, &sms_psi,
           "the service centre's PSI (default: its number as a SIP URI)", "URI" },
+        { "lte", 0, 0, G_OPTION_ARG_NONE, &lte,
+          "also register over the LTE IMS PDN", NULL },
+        { "ims-apn", 0, 0, G_OPTION_ARG_STRING, &apn,
+          "APN of an IMS context imsd adds when the modem has none (default ims)", "APN" },
+        { "pcscf", 0, 0, G_OPTION_ARG_STRING_ARRAY, &pcscf,
+          "P-CSCF on the LTE IMS PDN when oFono gives none (repeatable)", "IPv4" },
+        { "prefer-lte", 0, 0, G_OPTION_ARG_NONE, &d.prefer_lte,
+          "with both, register over LTE rather than Wi-Fi", NULL },
         { NULL, 0, 0, 0, NULL, NULL, NULL }
     };
     guint owner;
@@ -525,6 +578,9 @@ int main(int argc, char **argv)
     g_unix_signal_add(SIGINT, on_signal, &d);
     g_timeout_add_seconds(ENV_POLL_S, poll_env, &d);
     check_env(&d);
+    if (lte)
+        d.pdn = ims_pdn_new(d.bus, modem, apn, (const char *const *)pcscf, pdn_changed,
+                            cell_changed, &d);
 
     g_main_loop_run(d.loop);
 
@@ -537,7 +593,10 @@ int main(int argc, char **argv)
     ims_sms_free(d.sms);
     ims_calls_free(d.calls);
     ims_reg_free(d.reg);
+    ims_pdn_free(d.pdn);
     ims_env_free(d.env);
+    ims_env_free(d.lte);
+    ims_env_free(d.current);
     g_object_unref(d.bus);
     g_main_loop_unref(d.loop);
     g_free(d.env_path);
