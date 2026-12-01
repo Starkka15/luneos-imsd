@@ -381,6 +381,7 @@ static void test_rtnl(void)
         g_assert_cmpstr(addr, ==, "10.1.2.3");
     }
     n = ims_rtnl_addr(buf, sizeof(buf), FALSE, 7, "10.1.2.3", 24);
+    g_assert_cmpuint(n, ==, nh->nlmsg_len);
     g_assert_cmpuint(nh->nlmsg_type, ==, RTM_DELADDR);
     g_assert_cmpuint(nh->nlmsg_flags & NLM_F_CREATE, ==, 0);
     g_assert_cmpuint(ims_rtnl_addr(buf, sizeof(buf), TRUE, 7, "fe80::1", 24), ==, 0);
