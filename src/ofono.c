@@ -200,6 +200,10 @@ static void aka_done(GObject *src, GAsyncResult *res, gpointer data)
     memset(&aka, 0, sizeof(aka));
     aka.result = IMS_AKA_FAILED;
     if (!r) {
+        g_autofree char *name = g_dbus_error_get_remote_error(error);
+
+        /* luneos-vowifi's EAP-AKA at the same time: not the SIM failing */
+        aka.busy = !g_strcmp0(name, "org.ofono.Error.InProgress");
         aka.error = g_strdup(error->message);
         g_error_free(error);
     } else {

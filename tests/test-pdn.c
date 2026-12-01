@@ -22,6 +22,11 @@ static struct {
     char *proxy6;                  /* ProxyCSCF in IPv6.Settings, or NULL */
     char *addr4;                   /* an IPv4 address in Settings, or NULL */
     guint activations;             /* SetProperty Active true seen */
+    guint deactivations;           /* SetProperty Active false seen */
+    gboolean slow_off;             /* Active false answered, the context still active */
+    gboolean refuse_off;           /* Active false answered InProgress */
+    gboolean refuse_on;            /* Active true answered InProgress */
+    gboolean detached;             /* ConnectionManager Attached false */
     guint rounds;                  /* GetContexts answered */
     gboolean umts;                 /* registered on UMTS, not LTE */
     gboolean no_cell;              /* LTE without LocationAreaCode/CellId */
@@ -118,7 +123,8 @@ static void fake_method(GDBusConnection *c, const char *sender, const char *path
                                      " 'CellId': <uint32 2>},)");
     } else if (!g_strcmp0(iface, "org.ofono.ConnectionManager") &&
                !g_strcmp0(method, "GetProperties")) {
-        r = g_variant_new_parsed("({'Attached': <true>},)");
+        r = ctx.detached ? g_variant_new_parsed("({'Attached': <false>},)")
+                         : g_variant_new_parsed("({'Attached': <true>},)");
     } else if (!g_strcmp0(iface, "org.ofono.ConnectionManager")) {
         ctx.rounds++;
         r = contexts();
@@ -127,8 +133,25 @@ static void fake_method(GDBusConnection *c, const char *sender, const char *path
         g_autoptr(GVariant) v = NULL;
 
         g_variant_get(params, "(&sv)", &name, &v);
-        if (!g_strcmp0(name, "Active") && g_variant_get_boolean(v))
+        if (!g_strcmp0(name, "Active") && g_variant_get_boolean(v)) {
             ctx.activations++;
+            if (ctx.refuse_on) {
+                g_mutex_unlock(&lock);
+                g_dbus_method_invocation_return_dbus_error(inv, "org.ofono.Error.InProgress",
+                                                           "Operation already in progress");
+                return;
+            }
+        } else if (!g_strcmp0(name, "Active")) {
+            ctx.deactivations++;
+            if (ctx.refuse_off) {
+                g_mutex_unlock(&lock);
+                g_dbus_method_invocation_return_dbus_error(inv, "org.ofono.Error.InProgress",
+                                                           "Operation already in progress");
+                return;
+            }
+            if (!ctx.slow_off)
+                ctx.active = FALSE;
+        }
         r = g_variant_new("()");
     }
     g_mutex_unlock(&lock);
@@ -664,6 +687,377 @@ static void test_activates(void)
     stop(pdn);
 }
 
+static guint count(const guint *field)
+{
+    guint n;
+
+    g_mutex_lock(&lock);
+    n = *field;
+    g_mutex_unlock(&lock);
+    return n;
+}
+
+static guint off_target;
+static gboolean deactivations_reach(guint n) { (void)n; return count(&ctx.deactivations) >= off_target; }
+
+/* IMS over the ePDG: an inactive context is left so, and activated once
+ * the PDN is wanted again */
+static void test_not_wanted(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.activations);
+
+    set_ctx(FALSE, NULL, NULL, NULL);
+    pdn = start(NULL);
+    ims_pdn_set_wanted(pdn, FALSE);
+    settle();
+    drain();
+    g_assert_cmpuint(count(&ctx.activations), ==, before);
+    g_assert_cmpuint(changes, ==, 0);
+    ims_pdn_set_wanted(pdn, TRUE);
+    settle();
+    g_assert_cmpuint(count(&ctx.activations), >, before);
+    stop(pdn);
+}
+
+/* an active one is deactivated, and the PDN handed up as gone */
+static void test_released(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.deactivations), acts = count(&ctx.activations);
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    /* at once, not at the next poll or signal */
+    ims_pdn_set_wanted(pdn, FALSE);
+    off_target = before + 1;
+    run_until(deactivations_reach, 0);
+    settle();
+    g_assert_cmpuint(count(&ctx.deactivations), ==, before + 1);
+    g_assert_null(last);
+    g_assert_cmpuint(changes, ==, 2);
+    /* and not activated again behind the ePDG's back */
+    drain();
+    g_assert_cmpuint(count(&ctx.activations), ==, acts);
+    stop(pdn);
+}
+
+/* with a call on it, not until the call is over */
+static void test_released_after_call(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.deactivations);
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    ims_pdn_set_busy(pdn, TRUE);
+    ims_pdn_set_wanted(pdn, FALSE);
+    settle();
+    drain();
+    g_assert_cmpuint(count(&ctx.deactivations), ==, before);
+    g_assert_nonnull(last);
+    g_assert_cmpuint(changes, ==, 1);
+    ims_pdn_set_busy(pdn, FALSE);
+    settle();
+    settle();
+    g_assert_cmpuint(count(&ctx.deactivations), ==, before + 1);
+    g_assert_null(last);
+    stop(pdn);
+}
+
+static void set_off(gboolean slow, gboolean refuse)
+{
+    g_mutex_lock(&lock);
+    ctx.slow_off = slow;
+    ctx.refuse_off = refuse;
+    g_mutex_unlock(&lock);
+}
+
+/* oFono answers before the context is down: asked once, not every round */
+static void test_released_once(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.deactivations);
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    set_off(TRUE, FALSE);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    ims_pdn_set_wanted(pdn, FALSE);
+    settle();
+    settle();
+    settle();
+    g_assert_cmpuint(count(&ctx.deactivations), ==, before + 1);
+    /* down now; once active again it may be asked anew */
+    set_ctx(FALSE, NULL, NULL, NULL);
+    settle();
+    g_assert_null(last);
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    settle();
+    g_assert_cmpuint(count(&ctx.deactivations), ==, before + 2);
+    set_off(FALSE, FALSE);
+    stop(pdn);
+}
+
+/* DHCPv6 still asking: given up with the PDN, before the context is down */
+static void test_released_drops_dhcp6(void)
+{
+    ImsPdn *pdn;
+
+    set_ctx(TRUE, "2001:db8:1:2::3", NULL, NULL);
+    set_off(TRUE, FALSE);
+    pdn = start(NULL);
+    run_until(queries_reach, 1);
+    g_assert_true(dh.pending);
+    ims_pdn_set_wanted(pdn, FALSE);
+    settle();
+    g_assert_false(dh.pending);
+    g_assert_cmpuint(dh.freed, ==, 1);
+    g_assert_null(last);
+    set_off(FALSE, FALSE);
+    stop(pdn);
+}
+
+/* one already active (an earlier imsd's) is taken up, not activated again */
+static void test_adopts_active(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.activations);
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    settle();
+    g_assert_cmpuint(count(&ctx.activations), ==, before);
+    g_assert_nonnull(last);
+    stop(pdn);
+}
+
+/* on exit, the context we used is deactivated */
+static void test_release(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.deactivations);
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    ims_pdn_release(pdn);
+    g_assert_cmpuint(count(&ctx.deactivations), ==, before + 1);
+    stop(pdn);
+    set_ctx(FALSE, NULL, NULL, NULL);
+}
+
+/* one we never used, or one already down, is left alone */
+static void test_release_unused(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.deactivations), acts = count(&ctx.activations);
+
+    set_ctx(FALSE, NULL, NULL, NULL);
+    pdn = start(NULL);
+    ims_pdn_set_wanted(pdn, FALSE);
+    settle();
+    g_assert_cmpuint(count(&ctx.activations), ==, acts);
+    /* someone else's, active now (no round runs before the release) */
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    ims_pdn_release(pdn);
+    g_assert_cmpuint(count(&ctx.deactivations), ==, before);
+    stop(pdn);
+    /* used, but down already */
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    set_ctx(FALSE, NULL, NULL, NULL);
+    ims_pdn_release(pdn);
+    g_assert_cmpuint(count(&ctx.deactivations), ==, before);
+    stop(pdn);
+}
+
+static guint ready_calls;
+
+static void ready_cb(ImsPdn *pdn, gpointer data)
+{
+    (void)pdn; (void)data;
+    ready_calls++;
+}
+
+/* attached on LTE, or not known yet; told when that changes */
+static void test_lte_ready(void)
+{
+    ImsPdn *pdn;
+
+    set_ctx(FALSE, NULL, NULL, NULL);
+    ready_calls = 0;
+    g_assert_false(ims_pdn_lte_ready(NULL));
+    pdn = start(NULL);
+    ims_pdn_set_ready_func(pdn, ready_cb, NULL);
+    ims_pdn_set_wanted(pdn, FALSE);
+    g_assert_true(ims_pdn_lte_ready(pdn));
+    settle();
+    g_assert_true(ims_pdn_lte_ready(pdn));
+    g_assert_cmpuint(ready_calls, ==, 0);
+    set_netreg(TRUE, FALSE);
+    settle();
+    g_assert_false(ims_pdn_lte_ready(pdn));
+    g_assert_cmpuint(ready_calls, ==, 1);
+    set_netreg(FALSE, FALSE);
+    settle();
+    g_assert_true(ims_pdn_lte_ready(pdn));
+    g_assert_cmpuint(ready_calls, ==, 2);
+    /* on LTE but not attached: no PDN to be had */
+    g_mutex_lock(&lock);
+    ctx.detached = TRUE;
+    g_mutex_unlock(&lock);
+    settle();
+    g_assert_false(ims_pdn_lte_ready(pdn));
+    g_assert_cmpuint(ready_calls, ==, 3);
+    g_mutex_lock(&lock);
+    ctx.detached = FALSE;
+    g_mutex_unlock(&lock);
+    stop(pdn);
+}
+
+/* oFono answers the activation before the context shows active: asked
+ * once, not every round; a refusal is asked again */
+static void test_activated_once(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.activations);
+
+    set_ctx(FALSE, NULL, NULL, NULL);
+    pdn = start(NULL);
+    settle();
+    settle();
+    settle();
+    g_assert_cmpuint(count(&ctx.activations), ==, before + 1);
+    /* up now: taken, and once down again asked anew */
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    settle();
+    g_assert_nonnull(last);
+    set_ctx(FALSE, NULL, NULL, NULL);
+    settle();
+    g_assert_cmpuint(count(&ctx.activations), ==, before + 2);
+    stop(pdn);
+}
+
+static void test_activate_refused(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.activations);
+
+    set_ctx(FALSE, NULL, NULL, NULL);
+    g_mutex_lock(&lock);
+    ctx.refuse_on = TRUE;
+    g_mutex_unlock(&lock);
+    pdn = start(NULL);
+    settle();
+    drain();
+    settle();
+    g_assert_cmpuint(count(&ctx.activations), >=, before + 2);
+    g_mutex_lock(&lock);
+    ctx.refuse_on = FALSE;
+    g_mutex_unlock(&lock);
+    stop(pdn);
+}
+
+/* the context going up or down is told too */
+static void test_active_told(void)
+{
+    ImsPdn *pdn;
+
+    set_ctx(FALSE, NULL, NULL, NULL);
+    set_off(TRUE, FALSE);
+    ready_calls = 0;
+    pdn = start(NULL);
+    ims_pdn_set_ready_func(pdn, ready_cb, NULL);
+    ims_pdn_set_wanted(pdn, FALSE);
+    settle();
+    g_assert_false(ims_pdn_active(pdn));
+    g_assert_false(ims_pdn_active(NULL));
+    g_assert_cmpuint(ready_calls, ==, 0);
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    settle();
+    g_assert_true(ims_pdn_active(pdn));
+    g_assert_cmpuint(ready_calls, ==, 1);
+    settle();
+    g_assert_cmpuint(ready_calls, ==, 1);
+    set_ctx(FALSE, NULL, NULL, NULL);
+    settle();
+    g_assert_false(ims_pdn_active(pdn));
+    g_assert_cmpuint(ready_calls, ==, 2);
+    set_off(FALSE, FALSE);
+    stop(pdn);
+}
+
+/* stopping: neither activated nor deactivated any more */
+static void test_frozen(void)
+{
+    ImsPdn *pdn;
+    guint acts = count(&ctx.activations), offs = count(&ctx.deactivations);
+
+    set_ctx(FALSE, NULL, NULL, NULL);
+    pdn = start(NULL);
+    ims_pdn_freeze(pdn);
+    ims_pdn_freeze(NULL);
+    settle();
+    drain();
+    g_assert_cmpuint(count(&ctx.activations), ==, acts);
+    stop(pdn);
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    ims_pdn_freeze(pdn);
+    ims_pdn_set_wanted(pdn, FALSE);
+    settle();
+    drain();
+    g_assert_cmpuint(count(&ctx.deactivations), ==, offs);
+    stop(pdn);
+    set_ctx(FALSE, NULL, NULL, NULL);
+}
+
+/* being activated counts as active (the tunnel is held down from then),
+ * and is told */
+static void test_activating_is_active(void)
+{
+    ImsPdn *pdn;
+
+    set_ctx(FALSE, NULL, NULL, NULL);
+    ready_calls = 0;
+    pdn = start(NULL);
+    ims_pdn_set_ready_func(pdn, ready_cb, NULL);
+    g_assert_false(ims_pdn_active(pdn));
+    settle();
+    g_assert_true(ims_pdn_active(pdn));
+    g_assert_cmpuint(ready_calls, ==, 1);
+    stop(pdn);
+}
+
+/* a refusal: asked again in a later round */
+static void test_release_refused(void)
+{
+    ImsPdn *pdn;
+    guint before = count(&ctx.deactivations);
+
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    set_off(FALSE, TRUE);
+    pdn = start(NULL);
+    run_until(changes_reach, 1);
+    ims_pdn_set_wanted(pdn, FALSE);
+    settle();
+    drain();
+    settle();
+    g_assert_cmpuint(count(&ctx.deactivations), >=, before + 2);
+    set_off(FALSE, FALSE);
+    settle();
+    drain();
+    settle();
+    g_assert_null(last);
+    stop(pdn);
+}
+
 int main(int argc, char **argv)
 {
     int r;
@@ -689,6 +1083,21 @@ int main(int argc, char **argv)
     g_test_add_func("/pdn/flicker", test_flicker);
     g_test_add_func("/pdn/flicker-in-call", test_flicker_in_call);
     g_test_add_func("/pdn/deactivated-in-call", test_deactivated_in_call);
+    g_test_add_func("/pdn/not-wanted", test_not_wanted);
+    g_test_add_func("/pdn/released", test_released);
+    g_test_add_func("/pdn/released-after-call", test_released_after_call);
+    g_test_add_func("/pdn/released-once", test_released_once);
+    g_test_add_func("/pdn/adopts-active", test_adopts_active);
+    g_test_add_func("/pdn/activated-once", test_activated_once);
+    g_test_add_func("/pdn/activate-refused", test_activate_refused);
+    g_test_add_func("/pdn/release", test_release);
+    g_test_add_func("/pdn/release-unused", test_release_unused);
+    g_test_add_func("/pdn/lte-ready", test_lte_ready);
+    g_test_add_func("/pdn/active-told", test_active_told);
+    g_test_add_func("/pdn/frozen", test_frozen);
+    g_test_add_func("/pdn/activating-is-active", test_activating_is_active);
+    g_test_add_func("/pdn/released-drops-dhcp6", test_released_drops_dhcp6);
+    g_test_add_func("/pdn/release-refused", test_release_refused);
     r = g_test_run();
 
     g_main_loop_quit(fake_loop);

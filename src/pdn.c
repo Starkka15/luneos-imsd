@@ -3,6 +3,10 @@
  *
  * imsd uses the modem's context of type "ims" (adding one with the IMS APN
  * if there is none) and activates it while the modem is attached on LTE.
+ * Only one IMS PDN at a time: while IMS goes over the ePDG, the context is
+ * not activated, and deactivated if it is (ims_pdn_set_wanted), as the PGW
+ * takes a second PDN to the IMS APN for a handover to LTE and stops the
+ * ePDG's.
  * Once it is active with an address, IPv4 or IPv6, its interface is set
  * up here (netcfg.c) and the environment handed up; when it goes, or LTE does,
  * that is handed up too. oFono is read again every few seconds and
@@ -54,6 +58,15 @@ struct _ImsPdn {
     gboolean on_lte;
     gint64 lte_lost;                  /* when on_lte went, 0 while on LTE */
     gboolean in_call;                 /* calls on it */
+    gboolean wanted;                  /* to be activated, or kept active */
+    gboolean deactivating;            /* asked, the context not yet inactive */
+    gboolean activating;              /* asked, the context not yet active */
+    gboolean frozen;                  /* stopping: the context left as it is */
+    gboolean used;                    /* activated, or taken up active, by us */
+    gboolean known, ready;            /* a round done; attached on LTE then */
+    gboolean ctx_active, was_active;  /* the context, this round and as told */
+    ImsPdnReadyFunc ready_changed;
+    gpointer ready_data;
     gboolean attached;
     ImsCell cell;
     ImsEnv *env;                      /* handed up, interface set up */
@@ -174,7 +187,17 @@ static void set_env(ImsPdn *pdn, ImsEnv *env)
 
 static void round_done(ImsPdn *pdn)
 {
+    gboolean before = ims_pdn_lte_ready(pdn), changed;
+
+    pdn->known = TRUE;
+    pdn->ready = pdn->modem && pdn->on_lte && pdn->attached;
+    if (!pdn->modem)
+        pdn->ctx_active = FALSE;
     pdn->busy = FALSE;
+    changed = ims_pdn_lte_ready(pdn) != before || ims_pdn_active(pdn) != pdn->was_active;
+    pdn->was_active = ims_pdn_active(pdn);
+    if (changed && pdn->ready_changed)
+        pdn->ready_changed(pdn, pdn->ready_data);
     if (pdn->again) {
         pdn->again = FALSE;
         refresh(pdn);
@@ -215,6 +238,37 @@ static void set_done(GObject *src, GAsyncResult *res, gpointer data)
         g_variant_unref(v);
 }
 
+/* refused: asked again in the next round; else the context's Active
+ * ends it, as oFono answers before the bearer is up or down. Asked once:
+ * a second request gets InProgress */
+static void deactivate_done(GObject *src, GAsyncResult *res, gpointer data)
+{
+    ImsPdn *pdn = data;
+    gboolean gone;
+    GVariant *v = finish(src, res, "SetProperty", &gone);
+
+    if (gone)
+        return;
+    if (v)
+        g_variant_unref(v);
+    else
+        pdn->deactivating = FALSE;
+}
+
+static void activate_done(GObject *src, GAsyncResult *res, gpointer data)
+{
+    ImsPdn *pdn = data;
+    gboolean gone;
+    GVariant *v = finish(src, res, "SetProperty", &gone);
+
+    if (gone)
+        return;
+    if (v)
+        g_variant_unref(v);
+    else
+        pdn->activating = FALSE;
+}
+
 static void added(GObject *src, GAsyncResult *res, gpointer data)
 {
     ImsPdn *pdn = data;
@@ -252,22 +306,40 @@ static void got_contexts(GObject *src, GAsyncResult *res, gpointer data)
         g_variant_unref(v);
     /* the PDN in use stays while its context is active through a short
      * loss of LTE, or a long one with calls on it */
-    usable = pdn->on_lte ||
-             (pdn->env && (pdn->in_call || g_get_monotonic_time() - pdn->lte_lost <
-                                            (gint64)LTE_GRACE_S * G_USEC_PER_SEC));
+    usable = (pdn->wanted || pdn->in_call) &&
+             (pdn->on_lte ||
+              (pdn->env && (pdn->in_call || g_get_monotonic_time() - pdn->lte_lost <
+                                             (gint64)LTE_GRACE_S * G_USEC_PER_SEC)));
     if (!ims_pdn_find(list, &path, &active, &settings, &settings6)) {
         if (list && !pdn->added) {
             pdn->added = TRUE;
             call(pdn, pdn->modem, "org.ofono.ConnectionManager", "AddContext",
                  g_variant_new("(s)", "ims"), "(o)", added);
         }
-    } else if (!active && pdn->attached && pdn->on_lte) {
-        g_message("activating the IMS context");
-        call(pdn, path, "org.ofono.ConnectionContext", "SetProperty",
-             g_variant_new("(sv)", "Active", g_variant_new_boolean(TRUE)), NULL,
-             set_done);
+    } else if (!active && pdn->attached && pdn->on_lte && pdn->wanted && !pdn->frozen) {
+        if (!pdn->activating) {
+            g_message("activating the IMS context");
+            pdn->used = TRUE;
+            pdn->activating = TRUE;
+            call(pdn, path, "org.ofono.ConnectionContext", "SetProperty",
+                 g_variant_new("(sv)", "Active", g_variant_new_boolean(TRUE)), NULL,
+                 activate_done);
+        }
+    } else if (active && !pdn->wanted && !pdn->in_call && !pdn->frozen) {
+        if (!pdn->deactivating) {
+            g_message("deactivating the IMS context: IMS is over the ePDG");
+            pdn->deactivating = TRUE;
+            call(pdn, path, "org.ofono.ConnectionContext", "SetProperty",
+                 g_variant_new("(sv)", "Active", g_variant_new_boolean(FALSE)), NULL,
+                 deactivate_done);
+        }
     } else if (active && usable) {
         g_autofree char *key = pdn6_key(settings6);
+
+        /* one already up (an earlier imsd's) is taken as it is */
+        if (!pdn->used)
+            g_message("using the active IMS context");
+        pdn->used = TRUE;
         g_auto(GStrv) fallback = NULL;
 
         /* a new activation, or another address: ask again */
@@ -285,6 +357,11 @@ static void got_contexts(GObject *src, GAsyncResult *res, gpointer data)
         }
         g_clear_error(&e);
     }
+    pdn->ctx_active = active;
+    if (!active)
+        pdn->deactivating = FALSE;
+    else
+        pdn->activating = FALSE;
     if (!active || !usable)
         dhcp6_reset(pdn);
     if (settings)
@@ -430,6 +507,7 @@ ImsPdn *ims_pdn_new(GDBusConnection *bus, const char *modem, const char *apn,
     pdn->modem_given = modem != NULL;
     pdn->apn = g_strdup(apn && *apn ? apn : "ims");
     pdn->pcscf = g_strdupv((char **)pcscf);
+    pdn->wanted = TRUE;
     pdn->changed = changed;
     pdn->cell_changed = cell_changed;
     pdn->data = data;
@@ -450,6 +528,74 @@ void ims_pdn_set_busy(ImsPdn *pdn, gboolean busy)
     /* calls over: a PDN kept for them may have to go */
     if (!busy)
         refresh(pdn);
+}
+
+/* attached on LTE, or not known yet: worth waiting for */
+gboolean ims_pdn_lte_ready(const ImsPdn *pdn)
+{
+    return pdn && (!pdn->known || pdn->ready);
+}
+
+/* the IMS context active as last read, or being activated */
+gboolean ims_pdn_active(const ImsPdn *pdn)
+{
+    return pdn && (pdn->ctx_active || pdn->activating);
+}
+
+/* stopping: no more activating or deactivating; the de-REGISTER may go
+ * over the PDN, and ims_pdn_release() takes it down after */
+void ims_pdn_freeze(ImsPdn *pdn)
+{
+    if (pdn)
+        pdn->frozen = TRUE;
+}
+
+void ims_pdn_set_ready_func(ImsPdn *pdn, ImsPdnReadyFunc func, gpointer user_data)
+{
+    pdn->ready_changed = func;
+    pdn->ready_data = user_data;
+}
+
+/* On exit, after the de-REGISTER: the context we used goes down with us,
+ * so no IMS PDN is left up beside a later ePDG tunnel. Synchronous, as the
+ * main loop is over. */
+void ims_pdn_release(ImsPdn *pdn)
+{
+    g_autoptr(GVariant) v = NULL, list = NULL, settings = NULL, settings6 = NULL;
+    g_autofree char *path = NULL;
+    gboolean active = FALSE;
+    GError *e = NULL;
+
+    if (!pdn || !pdn->used || !pdn->modem)
+        return;
+    v = g_dbus_connection_call_sync(pdn->bus, OFONO, pdn->modem,
+                                    "org.ofono.ConnectionManager", "GetContexts", NULL,
+                                    G_VARIANT_TYPE("(a(oa{sv}))"), G_DBUS_CALL_FLAGS_NONE,
+                                    CALL_MS, NULL, &e);
+    if (v)
+        list = g_variant_get_child_value(v, 0);
+    if (!ims_pdn_find(list, &path, &active, &settings, &settings6) || !active) {
+        g_clear_error(&e);
+        return;
+    }
+    g_message("deactivating the IMS context: stopping");
+    g_clear_pointer(&v, g_variant_unref);
+    v = g_dbus_connection_call_sync(pdn->bus, OFONO, path, "org.ofono.ConnectionContext",
+                                    "SetProperty",
+                                    g_variant_new("(sv)", "Active",
+                                                  g_variant_new_boolean(FALSE)),
+                                    NULL, G_DBUS_CALL_FLAGS_NONE, CALL_MS, NULL, &e);
+    if (!v)
+        g_warning("deactivating the IMS context: %s", e->message);
+    g_clear_error(&e);
+}
+
+void ims_pdn_set_wanted(ImsPdn *pdn, gboolean wanted)
+{
+    if (!pdn || pdn->wanted == wanted)
+        return;
+    pdn->wanted = wanted;
+    refresh(pdn);
 }
 
 /* the interface is put back; the context is left as it is */

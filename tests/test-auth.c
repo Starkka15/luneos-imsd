@@ -11,7 +11,9 @@
 #include <linux/rtnetlink.h>
 #include <net/if.h>
 
+#include <glib/gstdio.h>
 #include <string.h>
+#include <unistd.h>
 
 static void test_digest_rfc2617(void)
 {
@@ -392,6 +394,107 @@ static void test_addr(void)
     memset(&ss, 0, sizeof(ss));
     ss.ss_family = AF_UNIX;
     g_assert_null(ims_addr_from_sockaddr(&ss, &port));
+}
+
+/* one IMS PDN at a time */
+static void test_lte_pdn_wanted(void)
+{
+    /* ePDG first. No ePDG: LTE is all there is */
+    g_assert_true(ims_lte_pdn_wanted(FALSE, FALSE, IMS_BEARER_EPDG, FALSE, FALSE));
+    /* the ePDG up: not while IMS is over it, registered or not */
+    g_assert_false(ims_lte_pdn_wanted(TRUE, FALSE, IMS_BEARER_EPDG, TRUE, FALSE));
+    g_assert_false(ims_lte_pdn_wanted(TRUE, FALSE, IMS_BEARER_EPDG, FALSE, FALSE));
+    /* still over LTE: kept for its de-REGISTER */
+    g_assert_true(ims_lte_pdn_wanted(TRUE, FALSE, IMS_BEARER_LTE, TRUE, FALSE));
+    /* and let go once that is done */
+    g_assert_false(ims_lte_pdn_wanted(TRUE, FALSE, IMS_BEARER_LTE, FALSE, FALSE));
+    /* LTE first: not while a registration over the ePDG is on */
+    g_assert_false(ims_lte_pdn_wanted(TRUE, TRUE, IMS_BEARER_EPDG, TRUE, FALSE));
+    g_assert_false(ims_lte_pdn_wanted(FALSE, TRUE, IMS_BEARER_EPDG, TRUE, FALSE));
+    /* once it is off (de-registered, or never started) */
+    g_assert_true(ims_lte_pdn_wanted(TRUE, TRUE, IMS_BEARER_EPDG, FALSE, FALSE));
+    g_assert_true(ims_lte_pdn_wanted(TRUE, TRUE, IMS_BEARER_LTE, TRUE, FALSE));
+    g_assert_true(ims_lte_pdn_wanted(FALSE, TRUE, IMS_BEARER_LTE, FALSE, FALSE));
+    /* LTE first but given up on: not at all */
+    g_assert_false(ims_lte_pdn_wanted(FALSE, TRUE, IMS_BEARER_LTE, FALSE, TRUE));
+    g_assert_false(ims_lte_pdn_wanted(TRUE, TRUE, IMS_BEARER_EPDG, FALSE, TRUE));
+    /* given up means nothing with the ePDG first */
+    g_assert_true(ims_lte_pdn_wanted(FALSE, FALSE, IMS_BEARER_EPDG, FALSE, TRUE));
+}
+
+static void test_wait_for_lte(void)
+{
+    /* LTE first, LTE there, its PDN not up yet */
+    g_assert_true(ims_wait_for_lte(TRUE, TRUE, FALSE, FALSE, FALSE));
+    /* not with the ePDG first, without LTE, or once it is up */
+    g_assert_false(ims_wait_for_lte(FALSE, TRUE, FALSE, FALSE, FALSE));
+    g_assert_false(ims_wait_for_lte(TRUE, FALSE, FALSE, FALSE, FALSE));
+    g_assert_false(ims_wait_for_lte(TRUE, TRUE, TRUE, FALSE, FALSE));
+    /* not after the wait ran out, nor with calls up */
+    g_assert_false(ims_wait_for_lte(TRUE, TRUE, FALSE, TRUE, FALSE));
+    g_assert_false(ims_wait_for_lte(TRUE, TRUE, FALSE, FALSE, TRUE));
+}
+
+/* the ePDG tunnel held down while imsd goes for LTE or is on it */
+static void test_epdg_hold(void)
+{
+    /* waiting for, activating or with the LTE context up */
+    g_assert_true(ims_epdg_hold(FALSE, IMS_REG_IDLE, TRUE, FALSE));
+    g_assert_true(ims_epdg_hold(TRUE, IMS_REG_REGISTERING, TRUE, FALSE));
+    g_assert_true(ims_epdg_hold(TRUE, IMS_REG_IDLE, TRUE, FALSE));
+    /* registered over LTE, even as the context reads down a moment */
+    g_assert_true(ims_epdg_hold(TRUE, IMS_REG_REGISTERED, FALSE, FALSE));
+    /* none of it */
+    g_assert_false(ims_epdg_hold(TRUE, IMS_REG_REGISTERING, FALSE, FALSE));
+    g_assert_false(ims_epdg_hold(TRUE, IMS_REG_IDLE, FALSE, FALSE));
+    g_assert_false(ims_epdg_hold(FALSE, IMS_REG_REGISTERED, FALSE, FALSE));
+    /* the registration over LTE failed, or LTE given up on: let go */
+    g_assert_false(ims_epdg_hold(TRUE, IMS_REG_FAILED, TRUE, FALSE));
+    g_assert_true(ims_epdg_hold(FALSE, IMS_REG_FAILED, TRUE, FALSE));
+    g_assert_false(ims_epdg_hold(TRUE, IMS_REG_REGISTERED, TRUE, TRUE));
+    g_assert_false(ims_epdg_hold(FALSE, IMS_REG_IDLE, TRUE, TRUE));
+}
+
+static void test_wait_for_epdg(void)
+{
+    /* the ePDG first, Wi-Fi there, the tunnel held down */
+    g_assert_true(ims_wait_for_epdg(FALSE, TRUE, FALSE, FALSE));
+    /* not with LTE first, without Wi-Fi, once the tunnel is up, or with calls */
+    g_assert_false(ims_wait_for_epdg(TRUE, TRUE, FALSE, FALSE));
+    g_assert_false(ims_wait_for_epdg(FALSE, FALSE, FALSE, FALSE));
+    g_assert_false(ims_wait_for_epdg(FALSE, TRUE, TRUE, FALSE));
+    g_assert_false(ims_wait_for_epdg(FALSE, TRUE, FALSE, TRUE));
+}
+
+static void test_hold_write(void)
+{
+    g_autofree char *tmp = g_dir_make_tmp("imsd-hold-XXXXXX", NULL);
+    g_autofree char *path = NULL, *dir = NULL, *got = NULL, *want = NULL;
+    GError *e = NULL;
+
+    g_assert_nonnull(tmp);
+    /* its directory made if luneos-vowifi has not yet */
+    dir = g_build_filename(tmp, "luneos-vowifi", NULL);
+    path = g_build_filename(dir, "hold", NULL);
+    g_assert_true(ims_hold_write(path, TRUE, &e));
+    g_assert_no_error(e);
+    g_assert_true(g_file_get_contents(path, &got, NULL, NULL));
+    want = g_strdup_printf("%ld\n", (long)getpid());
+    g_assert_cmpstr(got, ==, want);
+    g_assert_true(ims_hold_write(path, FALSE, &e));
+    g_assert_no_error(e);
+    g_assert_false(g_file_test(path, G_FILE_TEST_EXISTS));
+    /* none to remove is no error */
+    g_assert_true(ims_hold_write(path, FALSE, &e));
+    g_assert_no_error(e);
+    /* a directory that cannot be made */
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+    g_assert_true(g_file_set_contents(dir, "x", 1, NULL));
+    g_assert_false(ims_hold_write(path, TRUE, &e));
+    g_assert_nonnull(e);
+    g_clear_error(&e);
+    g_assert_cmpint(g_remove(dir), ==, 0);
+    g_assert_cmpint(g_rmdir(tmp), ==, 0);
 }
 
 static void test_pani(void)
@@ -810,6 +913,32 @@ static void test_pdn_find(void)
     g_variant_unref(bare);
 }
 
+/* an inactive ims context ahead of the active one: the active one, its
+ * settings with it, and the first active one of two */
+static void test_pdn_find_active(void)
+{
+    GVariant *ctxs = g_variant_ref_sink(g_variant_new_parsed(
+        "[(objectpath '/m/context3', {'Type': <'ims'>, 'Active': <false>,"
+        "   'Settings': <{'Interface': <'old'>}>}),"
+        " (objectpath '/m/context4', {'Type': <'ims'>, 'Active': <true>,"
+        "   'IPv6.Settings': <{'Interface': <'rmnet1'>}>}),"
+        " (objectpath '/m/context5', {'Type': <'ims'>, 'Active': <true>})]"));
+    g_autofree char *path = NULL;
+    gboolean active = FALSE;
+    GVariant *settings = NULL, *settings6 = NULL;
+    const char *iface = NULL;
+
+    g_assert_true(ims_pdn_find(ctxs, &path, &active, &settings, &settings6));
+    g_assert_cmpstr(path, ==, "/m/context4");
+    g_assert_true(active);
+    g_assert_null(settings);
+    g_assert_nonnull(settings6);
+    g_assert_true(g_variant_lookup(settings6, "Interface", "&s", &iface));
+    g_assert_cmpstr(iface, ==, "rmnet1");
+    g_variant_unref(settings6);
+    g_variant_unref(ctxs);
+}
+
 static void test_bearer_choose(void)
 {
     ImsEnv e = { .bearer = IMS_BEARER_EPDG }, l = { .bearer = IMS_BEARER_LTE };
@@ -851,6 +980,12 @@ int main(int argc, char **argv)
     g_test_add_func("/env/pdn6", test_env_pdn6);
     g_test_add_func("/env/addr", test_addr);
     g_test_add_func("/env/pani", test_pani);
+    g_test_add_func("/env/lte-pdn-wanted", test_lte_pdn_wanted);
+    g_test_add_func("/env/wait-for-lte", test_wait_for_lte);
+    g_test_add_func("/env/pdn-find-active", test_pdn_find_active);
+    g_test_add_func("/env/epdg-hold", test_epdg_hold);
+    g_test_add_func("/env/wait-for-epdg", test_wait_for_epdg);
+    g_test_add_func("/env/hold-write", test_hold_write);
     g_test_add_func("/env/rtnl", test_rtnl);
     g_test_add_func("/env/cell", test_cell);
     g_test_add_func("/env/on-lte", test_on_lte);

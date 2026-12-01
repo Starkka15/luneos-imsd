@@ -90,7 +90,7 @@ test('call', test_call)
 
 # the registration's retries with a fake SIM, transport and modem watch
 test_reg = executable('test-reg', 'tests/test-reg.c', 'src/reg.c',
-  c_args : '-DMODEM_KICK_MS=100',
+  c_args : ['-DMODEM_KICK_MS=100', '-DSIM_BUSY_MS=50'],
   link_with : core, dependencies : [glib, gio, osip],
   include_directories : include_directories('src'))
 test('reg', test_reg)

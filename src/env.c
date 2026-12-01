@@ -9,7 +9,9 @@
 #include "imsd.h"
 
 #include <arpa/inet.h>
+#include <errno.h>
 #include <string.h>
+#include <unistd.h>
 
 static gboolean is_ipv4(const char *s)
 {
@@ -296,23 +298,28 @@ gboolean ims_pdn_find(GVariant *contexts, char **path, gboolean *active,
     *settings6 = NULL;
     if (!contexts)
         return FALSE;
+    /* the first of type ims, or an active one after it: a second ims
+     * context activated beside the active one would take its bearer */
     g_variant_iter_init(&it, contexts);
     while (g_variant_iter_next(&it, "(&o@a{sv})", &p, &props)) {
         const char *type = NULL;
+        gboolean on = FALSE;
 
         g_variant_lookup(props, "Type", "&s", &type);
-        if (!g_strcmp0(type, "ims")) {
+        g_variant_lookup(props, "Active", "b", &on);
+        if (!g_strcmp0(type, "ims") && (!*path || (on && !*active))) {
+            g_free(*path);
+            g_clear_pointer(settings, g_variant_unref);
+            g_clear_pointer(settings6, g_variant_unref);
             *path = g_strdup(p);
-            g_variant_lookup(props, "Active", "b", active);
+            *active = on;
             *settings = g_variant_lookup_value(props, "Settings", G_VARIANT_TYPE("a{sv}"));
             *settings6 = g_variant_lookup_value(props, "IPv6.Settings",
                                                 G_VARIANT_TYPE("a{sv}"));
-            g_variant_unref(props);
-            return TRUE;
         }
         g_variant_unref(props);
     }
-    return FALSE;
+    return *path != NULL;
 }
 
 const ImsEnv *ims_bearer_choose(const ImsEnv *epdg, const ImsEnv *lte, gboolean prefer_lte)
@@ -320,6 +327,76 @@ const ImsEnv *ims_bearer_choose(const ImsEnv *epdg, const ImsEnv *lte, gboolean 
     if (prefer_lte)
         return lte ? lte : epdg;
     return epdg ? epdg : lte;
+}
+
+/* One IMS PDN at a time. A second PDN to the IMS APN beside the ePDG's is
+ * taken by the PGW for a handover to LTE: the ePDG's traffic stops (MT
+ * requests went missing, and the inner address went from under a
+ * registration in progress). So, with the ePDG first, the LTE one only
+ * while there is no ePDG, or IMS still goes over LTE (its de-REGISTER on a
+ * switch); with LTE first, not while a registration over the ePDG is in
+ * progress or up (it is de-registered first: ims_wait_for_lte). */
+gboolean ims_lte_pdn_wanted(gboolean epdg_up, gboolean prefer_lte, ImsBearer registered_over,
+                            gboolean reg_active, gboolean given_up)
+{
+    if (prefer_lte)
+        return !given_up && (registered_over != IMS_BEARER_EPDG || !reg_active);
+    return !epdg_up || (registered_over == IMS_BEARER_LTE && reg_active);
+}
+
+/* LTE first, attached on LTE (or not known yet), its IMS PDN not up yet:
+ * no registration over the ePDG meanwhile, as bringing the PDN up ends
+ * it. Not when LTE was given up on, or with calls up. */
+gboolean ims_wait_for_lte(gboolean prefer_lte, gboolean lte_ready, gboolean lte_up,
+                          gboolean given_up, gboolean in_call)
+{
+    return prefer_lte && lte_ready && !lte_up && !given_up && !in_call;
+}
+
+/* The ePDG first, Wi-Fi there but the tunnel held down for the LTE
+ * registration (luneos-vowifi's pending file): off LTE, then the tunnel.
+ * Not with calls up. */
+gboolean ims_wait_for_epdg(gboolean prefer_lte, gboolean epdg_pending, gboolean epdg_up,
+                           gboolean in_call)
+{
+    return !prefer_lte && epdg_pending && !epdg_up && !in_call;
+}
+
+/* The ePDG tunnel is held down while imsd goes for LTE or is on it, either
+ * way round: luneos-vowifi would bring it up beside the LTE IMS PDN (the
+ * PGW then takes one of them away), and its EAP-AKA would keep the SIM
+ * busy under our AKA. So while waiting for the LTE IMS PDN, while its
+ * context is being activated or is active, and while registered over LTE.
+ * Not once LTE was given up on, or its registration failed: the ePDG then. */
+gboolean ims_epdg_hold(gboolean over_lte, ImsRegState state, gboolean lte_going,
+                       gboolean given_up)
+{
+    if (given_up || (over_lte && state == IMS_REG_FAILED))
+        return FALSE;
+    return lte_going || (over_lte && state == IMS_REG_REGISTERED);
+}
+
+/* luneos-vowifi stays down while the file names a running luneos-imsd */
+gboolean ims_hold_write(const char *path, gboolean on, GError **error)
+{
+    g_autofree char *dir = NULL, *pid = NULL;
+
+    if (!on) {
+        if (unlink(path) < 0 && errno != ENOENT) {
+            g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
+                        "%s: %s", path, g_strerror(errno));
+            return FALSE;
+        }
+        return TRUE;
+    }
+    dir = g_path_get_dirname(path);
+    if (g_mkdir_with_parents(dir, 0700) < 0) {
+        g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
+                    "%s: %s", dir, g_strerror(errno));
+        return FALSE;
+    }
+    pid = g_strdup_printf("%ld\n", (long)getpid());
+    return g_file_set_contents(path, pid, -1, error);
 }
 
 char *ims_pani(ImsBearer bearer, const ImsCell *cell)

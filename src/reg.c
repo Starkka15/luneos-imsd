@@ -29,6 +29,12 @@
 #define MODEM_KICK_MS 1000
 #endif
 #define MAX_REJECTIONS 2
+/* the SIM busy with another authentication: the REGISTER again this soon,
+ * so many times, before it counts as a failure */
+#ifndef SIM_BUSY_MS
+#define SIM_BUSY_MS 3000
+#endif
+#define SIM_BUSY_TRIES 5
 #define DEFAULT_EXPIRES 600000
 #define SA_REQID_BASE 0x4d530000u      /* our reqids, apart from charon's */
 
@@ -71,6 +77,7 @@ struct _ImsReg {
     gsize res_len;
     guint32 nc;
     gboolean resynced;
+    guint sim_busy;                   /* busy answers in a row */
     guint aka_serial;                 /* drops stale AKA replies */
 
     char **assoc;
@@ -300,9 +307,8 @@ static char *build_register(ImsReg *reg, const char *transport,
     g_string_append_printf(m, "Security-Client: %s\r\n", sec);
     if (verify && reg->security_verify)
         g_string_append_printf(m, "Security-Verify: %s\r\n", reg->security_verify);
-    /* over LTE (TS 24.229 5.1.1.2.1); the ePDG registration has always
-     * gone without it */
-    if (reg->env->bearer == IMS_BEARER_LTE) {
+    /* TS 24.229 5.1.1.2.1, over either bearer: IEEE-802.11 over the ePDG */
+    {
         g_autofree char *pani = ims_reg_pani(reg);
 
         g_string_append_printf(m, "P-Access-Network-Info: %s\r\n", pani);
@@ -438,10 +444,21 @@ static void aka_done(const ImsAka *aka, gpointer data)
         send_resync(reg, aka->auts);
         return;
     }
+    if (aka->result != IMS_AKA_OK && aka->busy && ++reg->sim_busy <= SIM_BUSY_TRIES) {
+        g_message("SIM busy with another authentication; registering again in %d ms",
+                  SIM_BUSY_MS);
+        clear_timer(&reg->timeout);
+        reg->step = STEP_NONE;
+        clear_timer(&reg->timer);
+        reg->timer = g_timeout_add(SIM_BUSY_MS, retry_cb, reg);
+        return;
+    }
     if (aka->result != IMS_AKA_OK) {
+        reg->sim_busy = 0;
         fail(reg, FALSE, aka->error ? aka->error : "AKA failed");
         return;
     }
+    reg->sim_busy = 0;
     memcpy(reg->res, aka->res, aka->res_len);
     reg->res_len = aka->res_len;
     reg->nc = 0;
@@ -665,7 +682,9 @@ static void handle_response(ImsReg *reg, osip_message_t *msg)
     if (!reg->call_id || !msg->call_id->number ||
         !g_str_has_prefix(reg->call_id, msg->call_id->number))
         return;
-    if (code < 200)
+    /* nothing outstanding (a failure, or waiting out a busy SIM): a late
+     * or repeated answer is stale */
+    if (code < 200 || step == STEP_NONE)
         return;
     clear_timer(&reg->timeout);
 
@@ -892,18 +911,22 @@ void ims_reg_switch(ImsReg *reg, const ImsEnv *env, gboolean old_reachable)
     if (reg->step == STEP_DEREGISTER && !reg->stop_done) {
         /* switching already: register over the latest once done */
         ims_env_free(reg->next_env);
-        reg->next_env = ims_env_copy(env);
+        reg->next_env = env ? ims_env_copy(env) : NULL;
         return;
     }
     if (!old_reachable || reg->state != IMS_REG_REGISTERED || !reg->sa || !reg->tp ||
         reg->stop_done) {
-        ims_reg_start(reg, env);
+        /* no new bearer: just off the old one */
+        if (env)
+            ims_reg_start(reg, env);
+        else
+            ims_reg_abandon(reg);
         return;
     }
     /* TS 24.229 5.1.1.6: the binding over the old bearer goes first, so the
      * S-CSCF does not keep a contact nobody answers on until it expires */
     g_message("de-registering over the old bearer first");
-    reg->next_env = ims_env_copy(env);
+    reg->next_env = env ? ims_env_copy(env) : NULL;
     clear_timer(&reg->timer);
     send_register(reg, STEP_DEREGISTER);
 }

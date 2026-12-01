@@ -29,6 +29,17 @@ IMS PDN through oFono, and does the IMS side on the host:
   context's settings, else on IPv6 from DHCPv6 (an Information-Request,
   RFC 3319), else from `--pcscf`; registration over the ePDG or LTE
   (`--prefer-lte`), registering anew when the one in use goes or changes
+- one IMS PDN at a time: the network takes a second PDN to the IMS APN
+  for a handover and stops the first (Odido's ePDG deleted its tunnel
+  0.3 s after the LTE one was activated). So the LTE context is
+  activated only while no registration runs over the ePDG, the old
+  binding is de-registered before a switch, and while IMS is registered
+  over LTE, `/run/luneos-vowifi/hold` keeps luneos-vowifi's tunnel down.
+  luneos-vowifi shows in `/run/luneos-vowifi/pending` that it would
+  bring the tunnel up; with the ePDG first, imsd then de-registers over
+  LTE, deactivates the context and lets the tunnel come up. With LTE
+  first, imsd waits up to 20 s for the LTE PDN before the ePDG. No switch
+  happens during a call. On exit the context imsd used is deactivated.
 
 The registration is published on the system bus:
 
@@ -57,9 +68,9 @@ Needs GLib 2.66+ and libosip2; the `ofono` test also needs dbus-daemon.
 On Vodafone NL over Wi-Fi (Galaxy A3 2015), registration, calls in and
 out, hold and resume, SMS over IP both ways with delivery reports, and the
 fall back to circuit-switched SMS have been tried. Conference calls merge
-on the network; their oFono side is unit-tested only so far. The LTE IMS
-PDN is unit-tested but not yet tried on a network; on Odido, DHCPv6
-answers with the P-CSCFs and they take SIP over the PDN (tried by hand).
+on the network; their oFono side is unit-tested only so far. On Odido
+(Galaxy A3 2015) IMS registers over the IPv6-only LTE IMS PDN with the
+P-CSCFs from DHCPv6, and calls in and out work over it.
 oFono keeps the P-CSCFs the modem reports but does not publish them,
 hence DHCPv6 and `--pcscf`. Calls do not survive a switch between Wi-Fi
 and LTE yet.

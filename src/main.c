@@ -22,6 +22,10 @@
 #define CALLS_IFACE "org.webosports.Ims.Calls"
 #define SMS_IFACE "org.webosports.Ims.Sms"
 #define ENV_POLL_S 5
+/* LTE first: how long the ePDG waits for the LTE IMS PDN, and when LTE
+ * is tried again after that ran out */
+#define LTE_WAIT_S 20
+#define LTE_RETRY_S 300
 
 static const char introspection[] =
     "<node>"
@@ -77,6 +81,15 @@ typedef struct {
     ImsEnv *lte;                      /* the LTE IMS PDN's */
     ImsEnv *current;                  /* the one registered over */
     gboolean prefer_lte;
+    char *hold_path;                  /* holds luneos-vowifi's tunnel down */
+    gboolean held;
+    char *pending_path;               /* luneos-vowifi: held, would be up */
+    gboolean pending;
+    gboolean in_call;                 /* calls up */
+    guint lte_wait;                   /* waiting for the LTE IMS PDN to come up */
+    gint64 lte_given_up;              /* when the wait ran out, 0 if not */
+    guint lte_retry;                  /* the wait again then */
+    guint choose_idle;                /* choose_bearer() outside reg's callback */
     ImsPdn *pdn;
     guint reg_obj;
     gboolean stopping;
@@ -214,13 +227,21 @@ static void emit_calls(Imsd *d, const char *signal, GVariant *args)
         g_variant_unref(g_variant_ref_sink(args));
 }
 
+static void choose_bearer(Imsd *d);
+
 static void calls_changed(ImsCalls *calls, gpointer data)
 {
     Imsd *d = data;
     GVariant *list = ims_calls_list(calls);
 
-    /* a call keeps the LTE PDN through a flicker of the registration */
+    /* a call keeps the LTE PDN through a flicker of the registration, and
+     * the ePDG registration it is on until it is over */
     ims_pdn_set_busy(d->pdn, g_variant_n_children(list) > 0);
+    if (d->in_call != (g_variant_n_children(list) > 0)) {
+        d->in_call = !d->in_call;
+        if (!d->in_call)
+            choose_bearer(d);
+    }
     emit_calls(d, "CallsChanged", g_variant_new("(@a(usbssb))", list));
 }
 
@@ -372,12 +393,26 @@ static void sms_report(ImsSms *sms, guint token, const guint8 *pdu, gsize len,
     sms_pdu(data, "StatusReport", token, pdu, len);
 }
 
+static void update_pdn(Imsd *d);
+static void give_up_lte(Imsd *d, const char *why);
+static gboolean choose_idle(gpointer data);
+
 static void state_changed(ImsReg *reg, ImsRegState state, gpointer data)
 {
     Imsd *d = data;
     GVariantBuilder b;
 
     (void)reg;
+    /* LTE first, the registration over LTE failed: the ePDG for a while
+     * (not from inside reg.c's callback) */
+    if (state == IMS_REG_FAILED && d->prefer_lte && !d->lte_given_up && !d->stopping &&
+        ims_reg_bearer(d->reg) == IMS_BEARER_LTE) {
+        give_up_lte(d, "the registration over LTE failed");
+        if (!d->choose_idle)
+            d->choose_idle = g_idle_add(choose_idle, d);
+    }
+    /* a switch to the ePDG has left the LTE IMS PDN, or is under way */
+    update_pdn(d);
     if (state != IMS_REG_REGISTERED && d->calls)
         ims_calls_drop_all(d->calls);
     if (state != IMS_REG_REGISTERED && d->sms)
@@ -397,10 +432,109 @@ static void state_changed(ImsReg *reg, ImsRegState state, gpointer data)
                                   NULL);
 }
 
-/* register over the bearer to use now; a switch is a new registration */
-static void choose_bearer(Imsd *d)
+static void set_hold(Imsd *d, gboolean hold)
 {
-    const ImsEnv *want = ims_bearer_choose(d->env, d->lte, d->prefer_lte);
+    GError *e = NULL;
+
+    if (!ims_hold_write(d->hold_path, hold, &e)) {
+        g_warning("ePDG hold: %s", e->message);
+        g_error_free(e);
+        return;
+    }
+    if (hold != d->held)
+        g_message(hold ? "holding the ePDG tunnel down: IMS is registered over LTE"
+                       : "no longer holding the ePDG tunnel down");
+    d->held = hold;
+}
+
+/* one IMS PDN at a time: the LTE one only when IMS is not to go over the
+ * ePDG (ims_lte_pdn_wanted), the ePDG tunnel held down while imsd goes
+ * for LTE or is on it (ims_epdg_hold) */
+static void update_pdn(Imsd *d)
+{
+    ImsRegState st;
+    gboolean on_lte, hold;
+
+    if (d->stopping || !d->reg)
+        return;
+    st = ims_reg_state(d->reg);
+    on_lte = ims_reg_bearer(d->reg) == IMS_BEARER_LTE;
+    ims_pdn_set_wanted(d->pdn, ims_lte_pdn_wanted(d->env || d->pending, d->prefer_lte,
+                                                  ims_reg_bearer(d->reg),
+                                                  st == IMS_REG_REGISTERING ||
+                                                      st == IMS_REG_REGISTERED,
+                                                  d->lte_given_up != 0));
+    hold = ims_epdg_hold(on_lte, st, d->lte_wait || ims_pdn_active(d->pdn),
+                         d->lte_given_up != 0);
+    if (hold != d->held)
+        set_hold(d, hold);
+}
+
+static gboolean lte_retry_cb(gpointer data)
+{
+    Imsd *d = data;
+
+    d->lte_retry = 0;
+    d->lte_given_up = 0;
+    choose_bearer(d);
+    return G_SOURCE_REMOVE;
+}
+
+/* LTE first, but LTE not to be had: the ePDG until LTE_RETRY_S on */
+static void give_up_lte(Imsd *d, const char *why)
+{
+    g_message("%s; the ePDG for now, LTE again in %d s", why, LTE_RETRY_S);
+    d->lte_given_up = g_get_monotonic_time();
+    if (!d->lte_retry)
+        d->lte_retry = g_timeout_add_seconds(LTE_RETRY_S, lte_retry_cb, d);
+}
+
+static gboolean lte_wait_cb(gpointer data)
+{
+    Imsd *d = data;
+
+    d->lte_wait = 0;
+    give_up_lte(d, "no LTE IMS PDN in time");
+    choose_bearer(d);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean choose_idle(gpointer data)
+{
+    Imsd *d = data;
+
+    d->choose_idle = 0;
+    choose_bearer(d);
+    return G_SOURCE_REMOVE;
+}
+
+/* LTE first and LTE there: wait for its IMS PDN (ims_wait_for_lte), for
+ * LTE_WAIT_S at most */
+static gboolean wait_for_lte(Imsd *d)
+{
+    gboolean wait = ims_wait_for_lte(d->prefer_lte, ims_pdn_lte_ready(d->pdn), d->lte != NULL,
+                                     d->lte_given_up != 0, d->in_call);
+
+    if (!wait && d->lte_wait) {
+        g_source_remove(d->lte_wait);
+        d->lte_wait = 0;
+    } else if (wait && !d->lte_wait) {
+        g_message("waiting for the LTE IMS PDN");
+        d->lte_wait = g_timeout_add_seconds(LTE_WAIT_S, lte_wait_cb, d);
+    }
+    return wait;
+}
+
+/* register over the bearer to use now; a switch is a new registration */
+static void switch_bearer(Imsd *d)
+{
+    gboolean wait_lte = wait_for_lte(d);
+    gboolean wait_epdg = ims_wait_for_epdg(d->prefer_lte, d->pending, d->env != NULL,
+                                           d->in_call);
+    const ImsEnv *want = wait_lte || wait_epdg
+                             ? NULL
+                             : ims_bearer_choose(d->env, d->lte_given_up ? NULL : d->lte,
+                                                 d->prefer_lte);
     gboolean old_up;
 
     if (d->stopping || ims_env_equal(want, d->current))
@@ -412,14 +546,30 @@ static void choose_bearer(Imsd *d)
     ims_env_free(d->current);
     d->current = want ? ims_env_copy(want) : NULL;
     if (!want) {
-        g_message("no bearer for IMS");
-        ims_reg_abandon(d->reg);
+        g_message(wait_lte ? "off the ePDG until the LTE IMS PDN is up"
+                  : wait_epdg ? "off LTE until the ePDG tunnel is up"
+                              : "no bearer for IMS");
+        /* off the ePDG for LTE: its binding de-registered first */
+        ims_reg_switch(d->reg, NULL, old_up);
         return;
     }
     g_message("registering over %s: address %s, %d P-CSCF(s)",
               want->bearer == IMS_BEARER_LTE ? "the LTE IMS PDN" : "the ePDG",
               want->vip, want->n_pcscf);
     ims_reg_switch(d->reg, d->current, old_up);
+}
+
+static void choose_bearer(Imsd *d)
+{
+    switch_bearer(d);
+    update_pdn(d);
+}
+
+/* attached on LTE or not, the context up or down */
+static void lte_ready_changed(ImsPdn *pdn, gpointer data)
+{
+    (void)pdn;
+    choose_bearer(data);
 }
 
 static void pdn_changed(ImsPdn *pdn, const ImsEnv *env, gpointer data)
@@ -447,6 +597,12 @@ static void check_env(Imsd *d)
 
     if (d->stopping)
         return;
+    if (g_file_test(d->pending_path, G_FILE_TEST_EXISTS) != d->pending) {
+        d->pending = !d->pending;
+        if (d->pending)
+            g_message("Wi-Fi is there for the ePDG, the tunnel held down");
+        choose_bearer(d);
+    }
     env = ims_env_load(d->env_path, &error);
     if (!env) {
         if (d->env) {
@@ -490,6 +646,7 @@ static gboolean on_signal(gpointer data)
         return G_SOURCE_CONTINUE;
     d->stopping = TRUE;
     g_message("stopping");
+    ims_pdn_freeze(d->pdn);
     ims_reg_stop(d->reg, G_CALLBACK(stopped), d);
     return G_SOURCE_CONTINUE;
 }
@@ -567,6 +724,14 @@ int main(int argc, char **argv)
     sms = ims_feature_on(FEATURE_DEFAULT, sms, no_sms);
     if (!d.env_path)
         d.env_path = g_strdup("/run/luneos-vowifi/ims.env");
+    {
+        g_autofree char *dir = g_path_get_dirname(d.env_path);
+
+        d.hold_path = g_build_filename(dir, "hold", NULL);
+        d.pending_path = g_build_filename(dir, "pending", NULL);
+    }
+    /* one left by an imsd that died is not ours to keep */
+    set_hold(&d, FALSE);
 
     signal(SIGPIPE, SIG_IGN);
     gst_init(NULL, NULL);
@@ -615,10 +780,14 @@ int main(int argc, char **argv)
     g_unix_signal_add(SIGTERM, on_signal, &d);
     g_unix_signal_add(SIGINT, on_signal, &d);
     g_timeout_add_seconds(ENV_POLL_S, poll_env, &d);
-    check_env(&d);
-    if (lte)
+    /* the PDN first: with LTE first, the ePDG waits for its first look */
+    if (lte) {
         d.pdn = ims_pdn_new(d.bus, modem, apn, (const char *const *)pcscf, pdn_changed,
                             cell_changed, &d);
+        ims_pdn_set_ready_func(d.pdn, lte_ready_changed, &d);
+    }
+    check_env(&d);
+    update_pdn(&d);
 
     g_main_loop_run(d.loop);
 
@@ -631,12 +800,24 @@ int main(int argc, char **argv)
     ims_sms_free(d.sms);
     ims_calls_free(d.calls);
     ims_reg_free(d.reg);
+    /* after the de-REGISTER: the context we used goes down too */
+    ims_pdn_release(d.pdn);
     ims_pdn_free(d.pdn);
+    if (d.lte_wait)
+        g_source_remove(d.lte_wait);
+    if (d.lte_retry)
+        g_source_remove(d.lte_retry);
+    if (d.choose_idle)
+        g_source_remove(d.choose_idle);
     ims_env_free(d.env);
     ims_env_free(d.lte);
     ims_env_free(d.current);
     g_object_unref(d.bus);
     g_main_loop_unref(d.loop);
+    if (d.held)
+        set_hold(&d, FALSE);
+    g_free(d.hold_path);
+    g_free(d.pending_path);
     g_free(d.env_path);
     return 0;
 }

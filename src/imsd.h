@@ -138,6 +138,12 @@ void ims_dhcp6_free(ImsDhcp6 *q);
 /* the environment to register in: either there is, the LTE PDN first if
  * prefer_lte, else the ePDG; NULL for none */
 const ImsEnv *ims_bearer_choose(const ImsEnv *epdg, const ImsEnv *lte, gboolean prefer_lte);
+gboolean ims_lte_pdn_wanted(gboolean epdg_up, gboolean prefer_lte, ImsBearer registered_over,
+                            gboolean reg_active, gboolean given_up);
+gboolean ims_wait_for_lte(gboolean prefer_lte, gboolean lte_ready, gboolean lte_up,
+                          gboolean given_up, gboolean in_call);
+gboolean ims_wait_for_epdg(gboolean prefer_lte, gboolean epdg_pending, gboolean epdg_up,
+                           gboolean in_call);
 
 /* the LTE IMS PDN through oFono: changed runs with the environment once
  * it is up (its interface set up) and with NULL when it goes; cell_changed
@@ -149,9 +155,18 @@ ImsPdn *ims_pdn_new(GDBusConnection *bus, const char *modem, const char *apn,
                     const char *const *pcscf, ImsPdnFunc changed,
                     ImsPdnCellFunc cell_changed, gpointer user_data);
 void ims_pdn_free(ImsPdn *pdn);
+typedef void (*ImsPdnReadyFunc)(ImsPdn *pdn, gpointer user_data);
+gboolean ims_pdn_lte_ready(const ImsPdn *pdn);
+gboolean ims_pdn_active(const ImsPdn *pdn);
+/* func: told when ims_pdn_lte_ready() or ims_pdn_active() changes */
+void ims_pdn_set_ready_func(ImsPdn *pdn, ImsPdnReadyFunc func, gpointer user_data);
+void ims_pdn_release(ImsPdn *pdn);
+void ims_pdn_freeze(ImsPdn *pdn);
 /* calls are up over the PDN: while the context stays active it is kept,
  * whatever the registration with the network says for a moment */
 void ims_pdn_set_busy(ImsPdn *pdn, gboolean busy);
+/* FALSE: the context is not activated, and deactivated unless calls are on it */
+void ims_pdn_set_wanted(ImsPdn *pdn, gboolean wanted);
 
 /* The SIM, from oFono */
 typedef struct {
@@ -189,6 +204,7 @@ typedef struct {
     guint8 ik[16];
     guint8 auts[14];
     char *error;
+    gboolean busy;                    /* the SIM answering another (InProgress) */
 } ImsAka;
 
 typedef void (*ImsAkaFunc)(const ImsAka *aka, gpointer user_data);
@@ -312,6 +328,9 @@ typedef enum {
 } ImsRegState;
 
 const char *ims_reg_state_name(ImsRegState s);
+gboolean ims_epdg_hold(gboolean over_lte, ImsRegState state, gboolean lte_going,
+                       gboolean given_up);
+gboolean ims_hold_write(const char *path, gboolean on, GError **error);
 
 typedef struct _ImsReg ImsReg;
 typedef void (*ImsRegStateFunc)(ImsReg *reg, ImsRegState state,

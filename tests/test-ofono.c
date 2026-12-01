@@ -49,7 +49,13 @@ static const char fake_xml[] =
     " <interface name='org.ofono.SimAuthentication'>"
     "  <method name='GetApplications'><arg type='a{oa{sv}}' direction='out'/></method>"
     " </interface>"
+    " <interface name='org.ofono.USimApplication'>"
+    "  <method name='UmtsAuthenticate'><arg type='ay' direction='in'/>"
+    "   <arg type='ay' direction='in'/><arg type='a{say}' direction='out'/></method>"
+    " </interface>"
     "</node>";
+
+static const char *aka_error;      /* UmtsAuthenticate's error, NULL: answered */
 
 static const FakeModem *modem_at(const char *path)
 {
@@ -112,6 +118,21 @@ static GVariant *applications(const char *path)
     return g_variant_new("(a{oa{sv}})", &b);
 }
 
+static GVariant *aka_answer(void)
+{
+    static const guint8 res[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, key[16] = { 9 };
+    GVariantBuilder b;
+
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a{say}"));
+    g_variant_builder_add(&b, "{s@ay}", "RES",
+                          g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, res, 8, 1));
+    g_variant_builder_add(&b, "{s@ay}", "CK",
+                          g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, key, 16, 1));
+    g_variant_builder_add(&b, "{s@ay}", "IK",
+                          g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, key, 16, 1));
+    return g_variant_new("(a{say})", &b);
+}
+
 static void fake_method(GDBusConnection *c, const char *sender, const char *path,
                         const char *iface, const char *method, GVariant *params,
                         GDBusMethodInvocation *inv, gpointer data)
@@ -130,6 +151,14 @@ static void fake_method(GDBusConnection *c, const char *sender, const char *path
         r = modem_props();
     else if (m && !g_strcmp0(iface, "org.ofono.SimAuthentication"))
         r = applications(path);
+    else if (!g_strcmp0(iface, "org.ofono.USimApplication") && aka_error) {
+        const char *name = aka_error;
+
+        g_mutex_unlock(&lock);
+        g_dbus_method_invocation_return_dbus_error(inv, name, "the SIM said no");
+        return;
+    } else if (!g_strcmp0(iface, "org.ofono.USimApplication"))
+        r = aka_answer();
     g_mutex_unlock(&lock);
     if (r)
         g_dbus_method_invocation_return_value(inv, r);
@@ -157,13 +186,19 @@ static gpointer fake_main(gpointer data)
     g_assert_no_error(error);
     for (gsize i = 0; i < G_N_ELEMENTS(paths); i++)
         for (int j = 0; info->interfaces[j]; j++) {
-            /* the Manager is on /, the rest on the modems */
-            if ((i == 0) != (j == 0))
+            /* the Manager is on /, the USIM on its own, the rest on the modems */
+            if ((i == 0) != (j == 0) ||
+                !g_strcmp0(info->interfaces[j]->name, "org.ofono.USimApplication"))
                 continue;
             g_dbus_connection_register_object(fake_conn, paths[i], info->interfaces[j],
                                               &fake_vtable, NULL, NULL, &error);
             g_assert_no_error(error);
         }
+    g_dbus_connection_register_object(fake_conn, "/ril_0/usim",
+                                      g_dbus_node_info_lookup_interface(info,
+                                          "org.ofono.USimApplication"),
+                                      &fake_vtable, NULL, NULL, &error);
+    g_assert_no_error(error);
     g_dbus_node_info_unref(info);
     r = g_dbus_connection_call_sync(fake_conn, "org.freedesktop.DBus", "/org/freedesktop/DBus",
                                     "org.freedesktop.DBus", "RequestName",
@@ -466,6 +501,63 @@ static void test_watch(void)
     g_object_unref(bus);
 }
 
+/* AKA through the USIM: answered, refused, and busy with another
+ * (luneos-vowifi's EAP-AKA), which the registration retries soon */
+typedef struct {
+    gboolean done;
+    ImsAkaResult result;
+    gboolean busy;
+    gsize res_len;
+} AkaSeen;
+
+static void aka_seen(const ImsAka *aka, gpointer data)
+{
+    AkaSeen *seen = data;
+
+    seen->done = TRUE;
+    seen->result = aka->result;
+    seen->busy = aka->busy;
+    seen->res_len = aka->res_len;
+}
+
+static void aka_once(GDBusConnection *bus, const ImsSim *sim, const char *error, AkaSeen *seen)
+{
+    const guint8 rnd[16] = { 0 }, autn[16] = { 0 };
+
+    g_mutex_lock(&lock);
+    aka_error = error;
+    g_mutex_unlock(&lock);
+    memset(seen, 0, sizeof(*seen));
+    ims_sim_aka(bus, sim, rnd, autn, aka_seen, seen);
+    while (!seen->done)
+        g_main_context_iteration(NULL, TRUE);
+}
+
+static void test_aka(void)
+{
+    const FakeModem m[] = { { "/ril_0", TRUE, TRUE, TRUE, "001010123456789", "001", "01" } };
+    GDBusConnection *bus = client();
+    GError *error = NULL;
+    ImsSim *sim;
+    AkaSeen seen;
+
+    set_modems(m, 1);
+    sim = ims_sim_read(bus, NULL, &error);
+    g_assert_no_error(error);
+    aka_once(bus, sim, NULL, &seen);
+    g_assert_cmpint(seen.result, ==, IMS_AKA_OK);
+    g_assert_cmpuint(seen.res_len, ==, 8);
+    g_assert_false(seen.busy);
+    aka_once(bus, sim, "org.ofono.Error.InProgress", &seen);
+    g_assert_cmpint(seen.result, ==, IMS_AKA_FAILED);
+    g_assert_true(seen.busy);
+    aka_once(bus, sim, "org.ofono.Error.Failed", &seen);
+    g_assert_cmpint(seen.result, ==, IMS_AKA_FAILED);
+    g_assert_false(seen.busy);
+    ims_sim_free(sim);
+    g_object_unref(bus);
+}
+
 int main(int argc, char **argv)
 {
     int rc;
@@ -485,6 +577,7 @@ int main(int argc, char **argv)
     g_test_add_func("/ofono/no-usable-modem", test_no_usable_modem);
     g_test_add_func("/ofono/change-usable", test_change_usable);
     g_test_add_func("/ofono/watch", test_watch);
+    g_test_add_func("/ofono/aka", test_aka);
     rc = g_test_run();
 
     g_main_loop_quit(fake_loop);

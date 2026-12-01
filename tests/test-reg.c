@@ -59,12 +59,30 @@ void ims_sim_free(ImsSim *sim)
     g_free(sim);
 }
 
+static guint aka_busy;             /* answers InProgress this many times */
+static guint aka_fail;             /* fails (not busy) this many times */
+
 void ims_sim_aka(GDBusConnection *bus, const ImsSim *sim, const guint8 rand[16],
                  const guint8 autn[16], ImsAkaFunc done, gpointer user_data)
 {
     ImsAka aka = { 0 };
 
     (void)bus; (void)sim; (void)rand; (void)autn;
+    if (aka_fail) {
+        aka_fail--;
+        aka.result = IMS_AKA_FAILED;
+        aka.error = (char *)"GDBus.Error:org.ofono.Error.Failed: the SIM said no";
+        done(&aka, user_data);
+        return;
+    }
+    if (aka_busy) {
+        aka_busy--;
+        aka.result = IMS_AKA_FAILED;
+        aka.busy = TRUE;
+        aka.error = (char *)"GDBus.Error:org.ofono.Error.InProgress: Operation already in progress";
+        done(&aka, user_data);
+        return;
+    }
     aka.result = IMS_AKA_OK;
     aka.res_len = 8;
     memset(aka.res, 0x11, sizeof(aka.res));
@@ -206,8 +224,8 @@ static void answer(int code, const char *reason, const char *extra)
     tp_recv(tp_last, msg, strlen(msg), IMS_TP_UDP, "10.0.0.1", 5060, 5060, tp_data);
 }
 
-/* 401 with an AKA challenge, the fake SIM answers, 200 OK */
-static void register_fully(void)
+/* 401 with an AKA challenge, which the fake SIM answers */
+static void challenge(void)
 {
     guint8 nonce[32];
     g_autofree char *b64 = NULL, *chal = NULL;
@@ -219,6 +237,12 @@ static void register_fully(void)
                            "Security-Server: ipsec-3gpp;alg=hmac-sha-1-96;ealg=null;"
                            "spi-c=1111;spi-s=2222;port-c=5062;port-s=5064;q=0.1\r\n", b64);
     answer(401, "Unauthorized", chal);
+}
+
+/* the challenge, then 200 OK */
+static void register_fully(void)
+{
+    challenge();
     answer(200, "OK", "Expires: 600000\r\n");
 }
 
@@ -498,12 +522,15 @@ static void test_switch_deregisters(void)
 {
     ImsReg *reg = setup(NULL);
     ImsEnv *epdg = tunnel(), *lte = lte6();
-    g_autofree char *via = NULL, *via2 = NULL;
+    g_autofree char *via = NULL, *via2 = NULL, *pani = NULL, *pani2 = NULL;
     guint before;
 
     sim_ok = TRUE;
     tp_ok = TRUE;
     ims_reg_start(reg, epdg);
+    /* the access named over either bearer */
+    pani = sent_header("P-Access-Network-Info");
+    g_assert_cmpstr(pani, ==, "IEEE-802.11");
     register_fully();
     g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
     before = sends;
@@ -519,6 +546,8 @@ static void test_switch_deregisters(void)
     g_assert_false(sent_is_deregister());
     via2 = sent_header("Via");
     g_assert_nonnull(strstr(via2, " [2001:db8:1:2::3]:"));
+    pani2 = sent_header("P-Access-Network-Info");
+    g_assert_cmpstr(pani2, ==, "3GPP-E-UTRAN-FDD");
     g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
     g_assert_cmpint(ims_reg_bearer(reg), ==, IMS_BEARER_LTE);
 
@@ -565,6 +594,147 @@ static void test_switch_unregistered(void)
 
     ims_env_free(epdg);
     ims_env_free(lte);
+    teardown_reg(reg);
+}
+
+/* off the ePDG with nothing to go to yet (LTE first, its PDN coming):
+ * de-registered, then idle; nothing registers again */
+static void test_switch_to_nothing(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *epdg = tunnel();
+    guint before;
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, epdg);
+    register_fully();
+    before = sends;
+    ims_reg_switch(reg, NULL, TRUE);
+    g_assert_cmpuint(sends, ==, before + 1);
+    g_assert_true(sent_is_deregister());
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+    answer(200, "OK", NULL);
+    g_assert_cmpuint(sends, ==, before + 1);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_IDLE);
+
+    ims_env_free(epdg);
+    teardown_reg(reg);
+}
+
+/* still registering: dropped, no de-REGISTER and no new REGISTER */
+static void test_switch_to_nothing_unregistered(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *epdg = tunnel();
+    guint before;
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, epdg);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+    before = sends;
+    ims_reg_switch(reg, NULL, TRUE);
+    g_assert_cmpuint(sends, ==, before);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_IDLE);
+
+    ims_env_free(epdg);
+    teardown_reg(reg);
+}
+
+static gboolean sends_reach(guint n) { return sends >= n; }
+
+static gboolean spin_for(gboolean (*cond)(guint), guint n)
+{
+    gint64 end = g_get_monotonic_time() + (gint64)5 * G_USEC_PER_SEC;
+
+    while (!cond(n) && g_get_monotonic_time() < end)
+        g_main_context_iteration(NULL, FALSE) || (g_usleep(1000), TRUE);
+    return cond(n);
+}
+#define spin_until(cond, n) g_assert_true(spin_for((cond), (n)))
+
+/* the SIM busy with luneos-vowifi's EAP-AKA: not a failure, the REGISTER
+ * again shortly (50 ms here); too often, a failure after all */
+static void test_sim_busy(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = lte6();
+    guint before;
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    aka_busy = 1;
+    ims_reg_start(reg, env);
+    before = sends;
+    challenge();
+    /* the 401 answered with nothing: no failure, registering still */
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+    g_assert_cmpuint(sends, ==, before);
+    g_assert_null(strstr(logged->str, "registration failed"));
+    /* the 401 again meanwhile (a retransmission): nothing to answer */
+    challenge();
+    g_assert_cmpuint(sends, ==, before);
+    spin_until(sends_reach, before + 1);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+    register_fully();
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+    teardown_reg(reg);
+
+    /* the tries count busy answers in a row: a success starts over */
+    reg = setup(NULL);
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, env);
+    for (guint round = 0; round < 2; round++) {
+        aka_busy = 5;
+        for (guint i = 0; i < 5; i++) {
+            before = sends;
+            challenge();
+            g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+            spin_until(sends_reach, before + 1);
+        }
+        register_fully();
+        g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+        if (!round) {
+            /* a new address: registering afresh, the same reg */
+            ImsEnv *moved = lte6();
+
+            g_free(moved->vip);
+            moved->vip = g_strdup("2001:db8:1:2::4");
+            ims_reg_start(reg, moved);
+            ims_env_free(moved);
+        }
+    }
+    teardown_reg(reg);
+
+    /* the SIM failing outright: a failure at once */
+    reg = setup(NULL);
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    aka_fail = 1;
+    ims_reg_start(reg, env);
+    challenge();
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    g_assert_nonnull(strstr(logged->str, "the SIM said no"));
+    teardown_reg(reg);
+
+    /* busy for good: a failure once the tries are used up */
+    reg = setup(NULL);
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    aka_busy = 100;
+    ims_reg_start(reg, env);
+    for (guint i = 0; i < 5; i++) {
+        before = sends;
+        challenge();
+        g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+        spin_until(sends_reach, before + 1);
+    }
+    challenge();
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    aka_busy = 0;
+    ims_env_free(env);
     teardown_reg(reg);
 }
 
@@ -801,6 +971,9 @@ int main(int argc, char **argv)
     g_test_add_func("/reg/switch-old-gone", test_switch_old_gone);
     g_test_add_func("/reg/switch-unregistered", test_switch_unregistered);
     g_test_add_func("/reg/switch-twice", test_switch_twice);
+    g_test_add_func("/reg/switch-to-nothing", test_switch_to_nothing);
+    g_test_add_func("/reg/sim-busy", test_sim_busy);
+    g_test_add_func("/reg/switch-to-nothing-unregistered", test_switch_to_nothing_unregistered);
     g_test_add_func("/reg/switch-then-stop", test_switch_then_stop);
     g_test_add_func("/reg/switch-no-answer", test_switch_no_answer);
     rc = g_test_run();
