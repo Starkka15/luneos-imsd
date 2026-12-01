@@ -11,6 +11,9 @@
  * registration's technology is imsd's bearer: IWLAN over the ePDG,
  * CELLULAR over the LTE IMS PDN.
  *
+ * SMS go over IMS too while it is registered, if luneos-imsd runs with
+ * --sms; where it cannot take one, oFono sends it over CS instead.
+ *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -18,6 +21,7 @@
 #include <binder_ext_ims_impl.h>
 #include <binder_ext_plugin_impl.h>
 #include <binder_ext_slot_impl.h>
+#include <binder_ext_sms_impl.h>
 
 #include <gio/gio.h>
 #include <string.h>
@@ -30,6 +34,7 @@
 #define IMSD_PATH "/org/webosports/Ims"
 #define IMSD_REG "org.webosports.Ims.Registration"
 #define IMSD_CALLS "org.webosports.Ims.Calls"
+#define IMSD_SMS "org.webosports.Ims.Sms"
 #define CALL_TIMEOUT_MS 30000
 
 static const char imsd_plugin_name[] = "imsd";
@@ -41,7 +46,7 @@ static const char imsd_plugin_name[] = "imsd";
 typedef struct imsd_link {
     GDBusConnection *bus;
     guint watch;
-    guint sub_props, sub_calls_changed, sub_disc, sub_ring;
+    guint sub_props, sub_calls_changed, sub_disc, sub_ring, sub_sms_in, sub_sms_report;
     gboolean present;
     gboolean registered;
     gboolean voice;
@@ -49,12 +54,31 @@ typedef struct imsd_link {
     GPtrArray *calls;                   /* BinderExtCallInfo*, NULL-terminated */
     GObject *ims;                       /* ImsdIms, not referenced */
     GObject *call;                      /* ImsdCall, not referenced */
+    GObject *sms;                       /* ImsdSms, not referenced */
+    GQueue sms_in;                      /* imsd's tokens of messages oFono has */
+    GHashTable *sms_reports;            /* TP-MR => token of a status report */
 } ImsdLink;
+
+/* every call to imsd goes through here (a test listens in) */
+static void imsd_bus_call_real(GDBusConnection *bus, const char *iface, const char *method,
+                               GVariant *args, const GVariantType *reply,
+                               GCancellable *cancel, GAsyncReadyCallback cb, gpointer data)
+{
+    g_dbus_connection_call(bus, IMSD_NAME, IMSD_PATH, iface, method, args, reply,
+                           G_DBUS_CALL_FLAGS_NONE, CALL_TIMEOUT_MS, cancel, cb, data);
+}
+
+static void (*imsd_bus_call)(GDBusConnection *bus, const char *iface, const char *method,
+                             GVariant *args, const GVariantType *reply,
+                             GCancellable *cancel, GAsyncReadyCallback cb,
+                             gpointer data) = imsd_bus_call_real;
 
 static void imsd_ims_changed(GObject *ims);
 static void imsd_call_changed(GObject *call);
 static void imsd_call_disconnected(GObject *call, guint id, BINDER_EXT_CALL_DISCONNECT_REASON r);
 static void imsd_call_ring(GObject *call);
+static void imsd_sms_incoming(GObject *sms, const guint8 *pdu, gsize len);
+static void imsd_sms_report(GObject *sms, const guint8 *pdu, gsize len, guint msg_ref);
 
 static void imsd_info_free(gpointer p)
 {
@@ -182,6 +206,56 @@ static void imsd_got_calls(GObject *src, GAsyncResult *res, gpointer data)
     }
 }
 
+/* the acknowledgement, which nobody waits for */
+static void imsd_sms_acked(GObject *src, GAsyncResult *res, gpointer data)
+{
+    GError *e = NULL;
+    GVariant *v = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &e);
+
+    (void)data;
+    if (v)
+        g_variant_unref(v);
+    if (e) {
+        ofono_warn("imsd: SMS acknowledgement: %s", e->message);
+        g_error_free(e);
+    }
+}
+
+static void imsd_link_sms_ack(ImsdLink *link, guint token, gboolean ok)
+{
+    if (link->bus && link->present)
+        imsd_bus_call(link->bus, IMSD_SMS, "AckSms", g_variant_new("(ub)", token, ok),
+                      NULL, NULL, imsd_sms_acked, NULL);
+}
+
+/* a message or status report from imsd: oFono acknowledges messages in
+ * the order they came (ack_incoming), reports by their TP-MR */
+static void imsd_link_sms_in(ImsdLink *link, gboolean report, guint token,
+                             const guint8 *pdu, gsize len)
+{
+    gsize sca = len ? (gsize)pdu[0] + 1 : 0;
+
+    if (!link->sms || len < sca + 2) {
+        /* nobody to take it, or no TPDU: refused, the SC tries again */
+        ofono_warn("imsd: SMS %s dropped", report ? "status report" : "message");
+        imsd_link_sms_ack(link, token, FALSE);
+        return;
+    }
+    if (report) {
+        guint mr = pdu[sca + 1];       /* TP-MR, after the first octet */
+        guint old = GPOINTER_TO_UINT(g_hash_table_lookup(link->sms_reports,
+                                                         GUINT_TO_POINTER(mr)));
+
+        if (old)                        /* never answered: let it go */
+            imsd_link_sms_ack(link, old, TRUE);
+        g_hash_table_insert(link->sms_reports, GUINT_TO_POINTER(mr), GUINT_TO_POINTER(token));
+        imsd_sms_report(link->sms, pdu, len, mr);
+    } else {
+        g_queue_push_tail(&link->sms_in, GUINT_TO_POINTER(token));
+        imsd_sms_incoming(link->sms, pdu, len);
+    }
+}
+
 static void imsd_signal(GDBusConnection *c, const char *sender, const char *path,
                         const char *iface, const char *signal, GVariant *params,
                         gpointer data)
@@ -217,6 +291,16 @@ static void imsd_signal(GDBusConnection *c, const char *sender, const char *path
     } else if (!strcmp(signal, "Ring")) {
         if (link->call)
             imsd_call_ring(link->call);
+    } else if (!strcmp(signal, "IncomingSms") || !strcmp(signal, "StatusReport")) {
+        guint token;
+        GVariant *v = NULL;
+        gsize len = 0;
+        const guint8 *pdu;
+
+        g_variant_get(params, "(u@ay)", &token, &v);
+        pdu = g_variant_get_fixed_array(v, &len, 1);
+        imsd_link_sms_in(link, !strcmp(signal, "StatusReport"), token, pdu, len);
+        g_variant_unref(v);
     }
 }
 
@@ -248,6 +332,9 @@ static void imsd_vanished(GDBusConnection *c, const char *name, gpointer data)
     DBG("luneos-imsd is gone");
     link->present = FALSE;
     link->registered = link->voice = link->cellular = FALSE;
+    /* its tokens went with it */
+    g_queue_clear(&link->sms_in);
+    g_hash_table_remove_all(link->sms_reports);
     if (link->ims)
         imsd_ims_changed(link->ims);
     if (had_calls) {
@@ -264,13 +351,23 @@ static void imsd_vanished(GDBusConnection *c, const char *name, gpointer data)
     }
 }
 
-static ImsdLink *imsd_link_new(void)
+/* a link with no bus yet */
+static ImsdLink *imsd_link_alloc(void)
 {
     ImsdLink *link = g_new0(ImsdLink, 1);
-    GError *e = NULL;
 
     link->calls = g_ptr_array_new_with_free_func(imsd_info_free);
     g_ptr_array_add(link->calls, NULL);
+    g_queue_init(&link->sms_in);
+    link->sms_reports = g_hash_table_new(g_direct_hash, g_direct_equal);
+    return link;
+}
+
+static ImsdLink *imsd_link_new(void)
+{
+    ImsdLink *link = imsd_link_alloc();
+    GError *e = NULL;
+
     link->bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &e);
     if (!link->bus) {
         ofono_error("imsd: system bus: %s", e->message);
@@ -285,6 +382,12 @@ static ImsdLink *imsd_link_new(void)
         imsd_signal, link, NULL);
     link->sub_disc = g_dbus_connection_signal_subscribe(link->bus, IMSD_NAME,
         IMSD_CALLS, "Disconnected", IMSD_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+        imsd_signal, link, NULL);
+    link->sub_sms_in = g_dbus_connection_signal_subscribe(link->bus, IMSD_NAME,
+        IMSD_SMS, "IncomingSms", IMSD_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+        imsd_signal, link, NULL);
+    link->sub_sms_report = g_dbus_connection_signal_subscribe(link->bus, IMSD_NAME,
+        IMSD_SMS, "StatusReport", IMSD_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
         imsd_signal, link, NULL);
     link->sub_ring = g_dbus_connection_signal_subscribe(link->bus, IMSD_NAME,
         IMSD_CALLS, "Ring", IMSD_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
@@ -302,9 +405,13 @@ static void imsd_link_free(ImsdLink *link)
         g_dbus_connection_signal_unsubscribe(link->bus, link->sub_calls_changed);
         g_dbus_connection_signal_unsubscribe(link->bus, link->sub_disc);
         g_dbus_connection_signal_unsubscribe(link->bus, link->sub_ring);
+        g_dbus_connection_signal_unsubscribe(link->bus, link->sub_sms_in);
+        g_dbus_connection_signal_unsubscribe(link->bus, link->sub_sms_report);
         g_object_unref(link->bus);
     }
     g_ptr_array_free(link->calls, TRUE);
+    g_queue_clear(&link->sms_in);
+    g_hash_table_destroy(link->sms_reports);
     g_free(link);
 }
 
@@ -541,9 +648,8 @@ static guint imsd_call_request(ImsdCall *self, const char *method, GVariant *arg
     r->user_data = user_data;
     /* the table frees the request; a cancelled call frees it itself */
     g_hash_table_insert(self->requests, GUINT_TO_POINTER(r->id), r);
-    g_dbus_connection_call(self->link->bus, IMSD_NAME, IMSD_PATH, IMSD_CALLS, method,
-                           args, NULL, G_DBUS_CALL_FLAGS_NONE, CALL_TIMEOUT_MS,
-                           r->cancel, imsd_call_done, r);
+    imsd_bus_call(self->link->bus, IMSD_CALLS, method, args, NULL, r->cancel,
+                  imsd_call_done, r);
     return r->id;
 }
 
@@ -734,6 +840,255 @@ static void imsd_call_class_init(ImsdCallClass *klass)
         G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
 
+/* ============================================================== SMS */
+
+typedef GObjectClass ImsdSmsClass;
+typedef struct imsd_sms {
+    GObject parent;
+    ImsdLink *link;
+    GHashTable *requests;               /* id => ImsdSmsReq */
+    guint last_id;
+} ImsdSms;
+
+static void imsd_sms_iface_init(BinderExtSmsInterface *iface);
+GType imsd_sms_get_type(void) G_GNUC_INTERNAL;
+G_DEFINE_TYPE_WITH_CODE(ImsdSms, imsd_sms, G_TYPE_OBJECT,
+    G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_SMS, imsd_sms_iface_init))
+#define IMSD_SMS_OBJ(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, imsd_sms_get_type(), ImsdSms)
+
+enum { SMS_SIGNAL_INCOMING, SMS_SIGNAL_REPORT, SMS_SIGNAL_COUNT };
+static guint imsd_sms_signals[SMS_SIGNAL_COUNT];
+
+static void imsd_sms_incoming(GObject *sms, const guint8 *pdu, gsize len)
+{
+    g_signal_emit(sms, imsd_sms_signals[SMS_SIGNAL_INCOMING], 0, pdu, (guint)len);
+}
+
+static void imsd_sms_report(GObject *sms, const guint8 *pdu, gsize len, guint msg_ref)
+{
+    g_signal_emit(sms, imsd_sms_signals[SMS_SIGNAL_REPORT], 0, pdu, (guint)len, msg_ref);
+}
+
+/* binder_sms hands the SC address as its raw octets (length, TOA, BCD)
+ * in a string, cut at the first 0x00; whole, it becomes "+E.164" or the
+ * digits, else "" and imsd asks oFono for the SC */
+static char *imsd_sms_smsc(const char *raw)
+{
+    gsize n = raw ? strlen(raw) : 0;
+    const guint8 *a = (const guint8 *)raw;
+    GString *s;
+
+    if (n < 3 || a[0] != n - 1)
+        return g_strdup("");
+    s = g_string_new((a[1] & 0x70) == 0x10 ? "+" : "");
+    for (gsize i = 2; i < n; i++) {
+        for (int half = 0; half < 2; half++) {
+            guint8 d = half ? a[i] >> 4 : a[i] & 0x0f;
+
+            if (d == 0x0f && half && i == n - 1)
+                break;
+            if (d > 9) {
+                g_string_free(s, TRUE);
+                return g_strdup("");
+            }
+            g_string_append_c(s, (char)('0' + d));
+        }
+    }
+    return g_string_free(s, FALSE);
+}
+
+/* imsd's answer as binder_sms takes it: CS where IMS could not */
+static BINDER_EXT_SMS_SEND_RESULT imsd_sms_result(const GError *e)
+{
+    if (!e)
+        return BINDER_EXT_SMS_SEND_RESULT_OK;
+    if (g_error_matches(e, G_IO_ERROR, G_IO_ERROR_FAILED))
+        return BINDER_EXT_SMS_SEND_RESULT_ERROR_NO_RETRY;      /* the SC said no */
+    if (g_error_matches(e, G_IO_ERROR, G_IO_ERROR_TIMED_OUT))
+        return BINDER_EXT_SMS_SEND_RESULT_ERROR_NETWORK_TIMEOUT;
+    if (g_error_matches(e, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED))
+        return BINDER_EXT_SMS_SEND_RESULT_RETRY;               /* over CS */
+    /* not registered, no --sms, imsd gone */
+    return BINDER_EXT_SMS_SEND_RESULT_ERROR_NO_SERVICE;
+}
+
+typedef struct {
+    ImsdSms *self;
+    guint id;
+    GCancellable *cancel;
+    BinderExtSmsSendFunc complete;
+    GDestroyNotify destroy;
+    void *user_data;
+} ImsdSmsReq;
+
+static void imsd_sms_req_free(gpointer p)
+{
+    ImsdSmsReq *r = p;
+
+    if (r->destroy)
+        r->destroy(r->user_data);
+    g_object_unref(r->cancel);
+    g_free(r);
+}
+
+static void imsd_sms_sent(GObject *src, GAsyncResult *res, gpointer data)
+{
+    ImsdSmsReq *r = data;
+    GError *e = NULL;
+    GVariant *v = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &e);
+    guint8 mr = 0;
+
+    if (g_error_matches(e, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+        g_error_free(e);
+        imsd_sms_req_free(r);
+        return;
+    }
+    if (v) {
+        g_variant_get(v, "(y)", &mr);
+        g_variant_unref(v);
+    }
+    if (e)
+        ofono_info("imsd: SMS not sent over IMS: %s", e->message);
+    if (r->complete)
+        r->complete(BINDER_EXT_SMS(r->self), imsd_sms_result(e), mr, r->user_data);
+    if (e)
+        g_error_free(e);
+    g_hash_table_remove(r->self->requests, GUINT_TO_POINTER(r->id));
+}
+
+static guint imsd_sms_send(BinderExtSms *ext, const char *smsc, const void *pdu,
+                           gsize pdu_len, guint msg_ref, BINDER_EXT_SMS_SEND_FLAGS flags,
+                           BinderExtSmsSendFunc complete, GDestroyNotify destroy,
+                           void *user_data)
+{
+    ImsdSms *self = IMSD_SMS_OBJ(ext);
+    g_autofree char *sc = imsd_sms_smsc(smsc);
+    ImsdSmsReq *r;
+
+    (void)msg_ref; (void)flags;         /* imsd sets the TP-MR */
+    if (!self->link->bus || !self->link->present)
+        return 0;
+    r = g_new0(ImsdSmsReq, 1);
+    r->self = self;
+    if (!++self->last_id)
+        self->last_id = 1;
+    r->id = self->last_id;
+    r->cancel = g_cancellable_new();
+    r->complete = complete;
+    r->destroy = destroy;
+    r->user_data = user_data;
+    g_hash_table_insert(self->requests, GUINT_TO_POINTER(r->id), r);
+    imsd_bus_call(self->link->bus, IMSD_SMS, "SendSms",
+                  g_variant_new("(s@ay)", sc,
+                                g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, pdu,
+                                                          pdu_len, 1)),
+                  G_VARIANT_TYPE("(y)"), r->cancel, imsd_sms_sent, r);
+    return r->id;
+}
+
+static void imsd_sms_cancel(BinderExtSms *ext, guint id)
+{
+    ImsdSms *self = IMSD_SMS_OBJ(ext);
+    ImsdSmsReq *r = g_hash_table_lookup(self->requests, GUINT_TO_POINTER(id));
+
+    if (r) {
+        g_hash_table_steal(self->requests, GUINT_TO_POINTER(id));
+        r->complete = NULL;
+        g_cancellable_cancel(r->cancel);
+    }
+}
+
+static void imsd_sms_ack_incoming(BinderExtSms *ext, gboolean ok)
+{
+    ImsdLink *link = IMSD_SMS_OBJ(ext)->link;
+    guint token = GPOINTER_TO_UINT(g_queue_pop_head(&link->sms_in));
+
+    if (token)
+        imsd_link_sms_ack(link, token, ok);
+}
+
+static void imsd_sms_ack_report(BinderExtSms *ext, guint msg_ref, gboolean ok)
+{
+    ImsdLink *link = IMSD_SMS_OBJ(ext)->link;
+    gpointer key = GUINT_TO_POINTER(msg_ref & 0xff);
+    guint token = GPOINTER_TO_UINT(g_hash_table_lookup(link->sms_reports, key));
+
+    if (token) {
+        g_hash_table_remove(link->sms_reports, key);
+        imsd_link_sms_ack(link, token, ok);
+    }
+}
+
+static gulong imsd_sms_add_report_handler(BinderExtSms *ext, BinderExtSmsReportFunc h,
+                                          void *user_data)
+{
+    return G_LIKELY(h) ? g_signal_connect(ext, "imsd-sms-report", G_CALLBACK(h),
+                                          user_data) : 0;
+}
+
+static gulong imsd_sms_add_incoming_handler(BinderExtSms *ext, BinderExtSmsIncomingFunc h,
+                                            void *user_data)
+{
+    return G_LIKELY(h) ? g_signal_connect(ext, "imsd-sms-incoming", G_CALLBACK(h),
+                                          user_data) : 0;
+}
+
+static void imsd_sms_remove_handler(BinderExtSms *ext, gulong id)
+{
+    if (G_LIKELY(id))
+        g_signal_handler_disconnect(ext, id);
+}
+
+static void imsd_sms_iface_init(BinderExtSmsInterface *iface)
+{
+    iface->flags |= BINDER_EXT_SMS_INTERFACE_FLAG_IMS_SUPPORT |
+                    BINDER_EXT_SMS_INTERFACE_FLAG_IMS_REQUIRED;
+    iface->version = BINDER_EXT_SMS_INTERFACE_VERSION;
+    iface->send = imsd_sms_send;
+    iface->cancel = imsd_sms_cancel;
+    iface->ack_report = imsd_sms_ack_report;
+    iface->ack_incoming = imsd_sms_ack_incoming;
+    iface->add_report_handler = imsd_sms_add_report_handler;
+    iface->add_incoming_handler = imsd_sms_add_incoming_handler;
+    iface->remove_handler = imsd_sms_remove_handler;
+}
+
+static void imsd_sms_init(ImsdSms *self)
+{
+    self->requests = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
+                                           imsd_sms_req_free);
+}
+
+static void imsd_sms_finalize(GObject *object)
+{
+    ImsdSms *self = IMSD_SMS_OBJ(object);
+    GHashTableIter it;
+    gpointer v;
+
+    /* cancelled ones come back to imsd_sms_sent, which frees them */
+    g_hash_table_iter_init(&it, self->requests);
+    while (g_hash_table_iter_next(&it, NULL, &v)) {
+        ImsdSmsReq *r = v;
+
+        g_hash_table_iter_steal(&it);
+        r->complete = NULL;
+        g_cancellable_cancel(r->cancel);
+    }
+    g_hash_table_destroy(self->requests);
+    G_OBJECT_CLASS(imsd_sms_parent_class)->finalize(object);
+}
+
+static void imsd_sms_class_init(ImsdSmsClass *klass)
+{
+    G_OBJECT_CLASS(klass)->finalize = imsd_sms_finalize;
+    imsd_sms_signals[SMS_SIGNAL_INCOMING] = g_signal_new("imsd-sms-incoming",
+        G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL,
+        G_TYPE_NONE, 2, G_TYPE_POINTER, G_TYPE_UINT);
+    imsd_sms_signals[SMS_SIGNAL_REPORT] = g_signal_new("imsd-sms-report",
+        G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL,
+        G_TYPE_NONE, 3, G_TYPE_POINTER, G_TYPE_UINT, G_TYPE_UINT);
+}
+
 /* ============================================================= slot */
 
 typedef BinderExtSlotClass ImsdSlotClass;
@@ -742,6 +1097,7 @@ typedef struct imsd_slot {
     ImsdLink *link;
     ImsdIms *ims;
     ImsdCall *call;
+    ImsdSms *sms;
 } ImsdSlot;
 
 GType imsd_slot_get_type(void) G_GNUC_INTERNAL;
@@ -756,16 +1112,19 @@ static gpointer imsd_slot_get_interface(BinderExtSlot *slot, GType iface)
         return self->ims;
     if (iface == BINDER_EXT_TYPE_CALL)
         return self->call;
+    if (iface == BINDER_EXT_TYPE_SMS)
+        return self->sms;
     return BINDER_EXT_SLOT_CLASS(imsd_slot_parent_class)->get_interface(slot, iface);
 }
 
 static void imsd_slot_drop(ImsdSlot *self)
 {
     if (self->link) {
-        self->link->ims = self->link->call = NULL;
+        self->link->ims = self->link->call = self->link->sms = NULL;
     }
     g_clear_object(&self->ims);
     g_clear_object(&self->call);
+    g_clear_object(&self->sms);
     if (self->link) {
         imsd_link_free(self->link);
         self->link = NULL;
@@ -791,8 +1150,11 @@ static void imsd_slot_init(ImsdSlot *self)
     self->ims->link = self->link;
     self->call = g_object_new(imsd_call_get_type(), NULL);
     self->call->link = self->link;
+    self->sms = g_object_new(imsd_sms_get_type(), NULL);
+    self->sms->link = self->link;
     self->link->ims = G_OBJECT(self->ims);
     self->link->call = G_OBJECT(self->call);
+    self->link->sms = G_OBJECT(self->sms);
 }
 
 static void imsd_slot_class_init(ImsdSlotClass *klass)
