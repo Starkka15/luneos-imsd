@@ -377,10 +377,22 @@ gboolean ims_epdg_hold(gboolean over_lte, ImsRegState state, gboolean lte_going,
 }
 
 /* luneos-vowifi stays down while the file names a running luneos-imsd */
+/* our pid, then the lines given, mode 0700 for the directory */
+static gboolean pid_file_write(const char *path, const char *extra, GError **error)
+{
+    g_autofree char *dir = g_path_get_dirname(path), *body = NULL;
+
+    if (g_mkdir_with_parents(dir, 0700) < 0) {
+        g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
+                    "%s: %s", dir, g_strerror(errno));
+        return FALSE;
+    }
+    body = g_strdup_printf("%ld\n%s", (long)getpid(), extra ? extra : "");
+    return g_file_set_contents(path, body, -1, error);
+}
+
 gboolean ims_hold_write(const char *path, gboolean on, GError **error)
 {
-    g_autofree char *dir = NULL, *pid = NULL;
-
     if (!on) {
         if (unlink(path) < 0 && errno != ENOENT) {
             g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
@@ -389,14 +401,36 @@ gboolean ims_hold_write(const char *path, gboolean on, GError **error)
         }
         return TRUE;
     }
-    dir = g_path_get_dirname(path);
-    if (g_mkdir_with_parents(dir, 0700) < 0) {
-        g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
-                    "%s: %s", dir, g_strerror(errno));
-        return FALSE;
-    }
-    pid = g_strdup_printf("%ld\n", (long)getpid());
-    return g_file_set_contents(path, pid, -1, error);
+    return pid_file_write(path, NULL, error);
+}
+
+/* A fresh ePDG tunnel the P-CSCF never answered over (Odido: the network
+ * still moving the IMS PDN off LTE when the S2b session came up, the ESP
+ * downlink dead while IKE works): luneos-vowifi is asked to set it up
+ * again. The inner address says which tunnel, so a newer one is left be. */
+gboolean ims_restart_write(const char *path, const char *vip, GError **error)
+{
+    g_autofree char *extra = g_strdup_printf("%s\n", vip);
+
+    return pid_file_write(path, extra, error);
+}
+
+/* ePDG first, but the tunnel set up again IMS_RESTART_TRIES times and the
+ * P-CSCF still never answered over it: LTE for a while */
+gboolean ims_give_up_epdg(gboolean prefer_lte, ImsBearer bearer, ImsRegState state,
+                          gboolean heard, guint restarts)
+{
+    return !prefer_lte && bearer == IMS_BEARER_EPDG && state == IMS_REG_FAILED && !heard &&
+           restarts >= IMS_RESTART_TRIES;
+}
+
+/* the registration over the ePDG failed without a single answer over this
+ * tunnel: set it up again, RESTART_TRIES times at most until registered */
+gboolean ims_tunnel_restart_wanted(ImsBearer bearer, ImsRegState state, gboolean heard,
+                                   guint restarts)
+{
+    return bearer == IMS_BEARER_EPDG && state == IMS_REG_FAILED && !heard &&
+           restarts < IMS_RESTART_TRIES;
 }
 
 char *ims_pani(ImsBearer bearer, const ImsCell *cell)

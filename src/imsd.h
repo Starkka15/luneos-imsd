@@ -331,6 +331,12 @@ const char *ims_reg_state_name(ImsRegState s);
 gboolean ims_epdg_hold(gboolean over_lte, ImsRegState state, gboolean lte_going,
                        gboolean given_up);
 gboolean ims_hold_write(const char *path, gboolean on, GError **error);
+#define IMS_RESTART_TRIES 2
+gboolean ims_restart_write(const char *path, const char *vip, GError **error);
+gboolean ims_give_up_epdg(gboolean prefer_lte, ImsBearer bearer, ImsRegState state,
+                          gboolean heard, guint restarts);
+gboolean ims_tunnel_restart_wanted(ImsBearer bearer, ImsRegState state, gboolean heard,
+                                   guint restarts);
 
 typedef struct _ImsReg ImsReg;
 typedef void (*ImsRegStateFunc)(ImsReg *reg, ImsRegState state,
@@ -359,6 +365,8 @@ typedef void (*ImsRegSipFunc)(ImsReg *reg, void *msg, ImsTpKind kind,
 /* "iwlan" or "cellular", as oFono's IpMultimediaSystem names them */
 const char *ims_bearer_name(ImsBearer bearer);
 ImsBearer ims_reg_bearer(ImsReg *reg);
+/* any answer over the current bearer since it was given */
+gboolean ims_reg_heard(ImsReg *reg);
 /* the cell we are on, NULL when not known; and P-Access-Network-Info */
 void ims_reg_set_cell(ImsReg *reg, const ImsCell *cell);
 char *ims_reg_pani(ImsReg *reg);

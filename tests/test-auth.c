@@ -497,6 +497,64 @@ static void test_hold_write(void)
     g_assert_cmpint(g_rmdir(tmp), ==, 0);
 }
 
+/* asking luneos-vowifi for the tunnel again: our pid and its address */
+static void test_restart_write(void)
+{
+    g_autofree char *tmp = g_dir_make_tmp("imsd-restart-XXXXXX", NULL);
+    g_autofree char *path = NULL, *dir = NULL, *got = NULL, *want = NULL;
+    GError *e = NULL;
+
+    g_assert_nonnull(tmp);
+    dir = g_build_filename(tmp, "luneos-vowifi", NULL);
+    path = g_build_filename(dir, "restart", NULL);
+    g_assert_true(ims_restart_write(path, "10.11.252.8", &e));
+    g_assert_no_error(e);
+    g_assert_true(g_file_get_contents(path, &got, NULL, NULL));
+    want = g_strdup_printf("%ld\n10.11.252.8\n", (long)getpid());
+    g_assert_cmpstr(got, ==, want);
+    g_assert_cmpint(g_remove(path), ==, 0);
+    g_assert_cmpint(g_rmdir(dir), ==, 0);
+    g_assert_true(g_file_set_contents(dir, "x", 1, NULL));
+    g_assert_false(ims_restart_write(path, "10.11.252.8", &e));
+    g_assert_nonnull(e);
+    g_clear_error(&e);
+    g_assert_cmpint(g_remove(dir), ==, 0);
+    g_assert_cmpint(g_rmdir(tmp), ==, 0);
+}
+
+/* the tunnel set up again: a failure over the ePDG with nothing heard */
+static void test_tunnel_restart_wanted(void)
+{
+    g_assert_true(ims_tunnel_restart_wanted(IMS_BEARER_EPDG, IMS_REG_FAILED, FALSE, 0));
+    g_assert_true(ims_tunnel_restart_wanted(IMS_BEARER_EPDG, IMS_REG_FAILED, FALSE,
+                                            IMS_RESTART_TRIES - 1));
+    g_assert_false(ims_tunnel_restart_wanted(IMS_BEARER_EPDG, IMS_REG_FAILED, FALSE,
+                                             IMS_RESTART_TRIES));
+    /* the P-CSCF answered (a rejection, say): the tunnel works */
+    g_assert_false(ims_tunnel_restart_wanted(IMS_BEARER_EPDG, IMS_REG_FAILED, TRUE, 0));
+    /* LTE has no tunnel; not failed is nothing to do */
+    g_assert_false(ims_tunnel_restart_wanted(IMS_BEARER_LTE, IMS_REG_FAILED, FALSE, 0));
+    g_assert_false(ims_tunnel_restart_wanted(IMS_BEARER_EPDG, IMS_REG_REGISTERING, FALSE, 0));
+    g_assert_false(ims_tunnel_restart_wanted(IMS_BEARER_EPDG, IMS_REG_IDLE, FALSE, 0));
+}
+
+/* ePDG first: LTE once the new tunnels are used up, never with LTE first */
+static void test_give_up_epdg(void)
+{
+    g_assert_true(ims_give_up_epdg(FALSE, IMS_BEARER_EPDG, IMS_REG_FAILED, FALSE,
+                                   IMS_RESTART_TRIES));
+    g_assert_false(ims_give_up_epdg(FALSE, IMS_BEARER_EPDG, IMS_REG_FAILED, FALSE,
+                                    IMS_RESTART_TRIES - 1));
+    g_assert_false(ims_give_up_epdg(TRUE, IMS_BEARER_EPDG, IMS_REG_FAILED, FALSE,
+                                    IMS_RESTART_TRIES));
+    g_assert_false(ims_give_up_epdg(FALSE, IMS_BEARER_EPDG, IMS_REG_FAILED, TRUE,
+                                    IMS_RESTART_TRIES));
+    g_assert_false(ims_give_up_epdg(FALSE, IMS_BEARER_LTE, IMS_REG_FAILED, FALSE,
+                                    IMS_RESTART_TRIES));
+    g_assert_false(ims_give_up_epdg(FALSE, IMS_BEARER_EPDG, IMS_REG_REGISTERING, FALSE,
+                                    IMS_RESTART_TRIES));
+}
+
 static void test_pani(void)
 {
     ImsCell cell = { "204", "16", 0x1234, 0x0abcdef };
@@ -986,6 +1044,9 @@ int main(int argc, char **argv)
     g_test_add_func("/env/epdg-hold", test_epdg_hold);
     g_test_add_func("/env/wait-for-epdg", test_wait_for_epdg);
     g_test_add_func("/env/hold-write", test_hold_write);
+    g_test_add_func("/env/restart-write", test_restart_write);
+    g_test_add_func("/env/tunnel-restart-wanted", test_tunnel_restart_wanted);
+    g_test_add_func("/env/give-up-epdg", test_give_up_epdg);
     g_test_add_func("/env/rtnl", test_rtnl);
     g_test_add_func("/env/cell", test_cell);
     g_test_add_func("/env/on-lte", test_on_lte);

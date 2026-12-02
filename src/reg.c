@@ -78,6 +78,7 @@ struct _ImsReg {
     guint32 nc;
     gboolean resynced;
     guint sim_busy;                   /* busy answers in a row */
+    gboolean heard;                   /* any answer over this env */
     guint aka_serial;                 /* drops stale AKA replies */
 
     char **assoc;
@@ -684,6 +685,7 @@ static void handle_response(ImsReg *reg, osip_message_t *msg)
         return;
     /* nothing outstanding (a failure, or waiting out a busy SIM): a late
      * or repeated answer is stale */
+    reg->heard = TRUE;
     if (code < 200 || step == STEP_NONE)
         return;
     clear_timer(&reg->timeout);
@@ -841,6 +843,7 @@ void ims_reg_start(ImsReg *reg, const ImsEnv *env)
         teardown(reg);
         ims_env_free(reg->env);
         reg->env = ims_env_copy(env);
+        reg->heard = FALSE;
         reg->halted = FALSE;
         reg->rejections = 0;
         reg->backoff = BACKOFF_MIN_S;
@@ -993,6 +996,11 @@ const char *ims_reg_pcscf(ImsReg *reg)
 const char *ims_bearer_name(ImsBearer bearer)
 {
     return bearer == IMS_BEARER_LTE ? "cellular" : "iwlan";
+}
+
+gboolean ims_reg_heard(ImsReg *reg)
+{
+    return reg->heard;
 }
 
 ImsBearer ims_reg_bearer(ImsReg *reg)

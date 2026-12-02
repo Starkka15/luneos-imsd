@@ -738,6 +738,32 @@ static void test_sim_busy(void)
     teardown_reg(reg);
 }
 
+/* any answer over the bearer counts as heard, until another is given */
+static void test_heard(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel(), *moved = lte6();
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, env);
+    g_assert_false(ims_reg_heard(reg));
+    answer(503, "Service Unavailable", NULL);
+    g_assert_true(ims_reg_heard(reg));
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    /* the same tunnel again: still heard */
+    ims_reg_start(reg, env);
+    g_assert_true(ims_reg_heard(reg));
+    /* another: not yet */
+    ims_reg_start(reg, moved);
+    g_assert_false(ims_reg_heard(reg));
+    challenge();
+    g_assert_true(ims_reg_heard(reg));
+    ims_env_free(env);
+    ims_env_free(moved);
+    teardown_reg(reg);
+}
+
 /* a second switch while de-registering: the latest bearer wins, and the
  * de-REGISTER is not sent twice */
 static void test_switch_twice(void)
@@ -973,6 +999,7 @@ int main(int argc, char **argv)
     g_test_add_func("/reg/switch-twice", test_switch_twice);
     g_test_add_func("/reg/switch-to-nothing", test_switch_to_nothing);
     g_test_add_func("/reg/sim-busy", test_sim_busy);
+    g_test_add_func("/reg/heard", test_heard);
     g_test_add_func("/reg/switch-to-nothing-unregistered", test_switch_to_nothing_unregistered);
     g_test_add_func("/reg/switch-then-stop", test_switch_then_stop);
     g_test_add_func("/reg/switch-no-answer", test_switch_no_answer);

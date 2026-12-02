@@ -36,6 +36,12 @@
  * kept this long (for good with a call on it), as the registration
  * flickers when the RIL restarts or reselects; the context's Active
  * false takes it down at once */
+/* the IMS context gone: the network moves the IMS PDN off LTE for a while
+ * after (Odido: an S2b session set up within ~3 s gets no ESP downlink), so
+ * it still counts as active this long */
+#ifndef PDN_SETTLE_MS
+#define PDN_SETTLE_MS 5000
+#endif
 #ifndef LTE_GRACE_S
 #define LTE_GRACE_S 10
 #endif
@@ -62,6 +68,8 @@ struct _ImsPdn {
     gboolean deactivating;            /* asked, the context not yet inactive */
     gboolean activating;              /* asked, the context not yet active */
     gboolean frozen;                  /* stopping: the context left as it is */
+    gboolean had_ctx;                 /* the context active or activating, last round */
+    guint settle;                     /* the context just gone: PDN_SETTLE_MS */
     gboolean used;                    /* activated, or taken up active, by us */
     gboolean known, ready;            /* a round done; attached on LTE then */
     gboolean ctx_active, was_active;  /* the context, this round and as told */
@@ -185,15 +193,42 @@ static void set_env(ImsPdn *pdn, ImsEnv *env)
     pdn->changed(pdn, env, pdn->data);
 }
 
+static void tell_changes(ImsPdn *pdn, gboolean before);
+
+static gboolean settle_done(gpointer data)
+{
+    ImsPdn *pdn = data;
+
+    pdn->settle = 0;
+    tell_changes(pdn, ims_pdn_lte_ready(pdn));
+    return G_SOURCE_REMOVE;
+}
+
 static void round_done(ImsPdn *pdn)
 {
-    gboolean before = ims_pdn_lte_ready(pdn), changed;
+    gboolean before = ims_pdn_lte_ready(pdn), has_ctx;
 
     pdn->known = TRUE;
     pdn->ready = pdn->modem && pdn->on_lte && pdn->attached;
     if (!pdn->modem)
         pdn->ctx_active = FALSE;
     pdn->busy = FALSE;
+    has_ctx = pdn->ctx_active || pdn->activating;
+    if (has_ctx && pdn->settle) {
+        g_source_remove(pdn->settle);
+        pdn->settle = 0;
+    } else if (!has_ctx && pdn->had_ctx && !pdn->settle) {
+        pdn->settle = g_timeout_add(PDN_SETTLE_MS, settle_done, pdn);
+    }
+    pdn->had_ctx = has_ctx;
+    tell_changes(pdn, before);
+}
+
+/* the LTE readiness or the context's state changed: told */
+static void tell_changes(ImsPdn *pdn, gboolean before)
+{
+    gboolean changed;
+
     changed = ims_pdn_lte_ready(pdn) != before || ims_pdn_active(pdn) != pdn->was_active;
     pdn->was_active = ims_pdn_active(pdn);
     if (changed && pdn->ready_changed)
@@ -536,10 +571,11 @@ gboolean ims_pdn_lte_ready(const ImsPdn *pdn)
     return pdn && (!pdn->known || pdn->ready);
 }
 
-/* the IMS context active as last read, or being activated */
+/* the IMS context active as last read, being activated, or gone less
+ * than PDN_SETTLE_MS ago */
 gboolean ims_pdn_active(const ImsPdn *pdn)
 {
-    return pdn && (pdn->ctx_active || pdn->activating);
+    return pdn && (pdn->ctx_active || pdn->activating || pdn->settle);
 }
 
 /* stopping: no more activating or deactivating; the de-REGISTER may go
@@ -605,6 +641,8 @@ void ims_pdn_free(ImsPdn *pdn)
         return;
     g_cancellable_cancel(pdn->cancel);
     g_source_remove(pdn->poll);
+    if (pdn->settle)
+        g_source_remove(pdn->settle);
     g_dbus_connection_signal_unsubscribe(pdn->bus, pdn->sub);
     dhcp6_reset(pdn);
     if (pdn->env) {

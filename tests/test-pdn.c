@@ -382,6 +382,15 @@ static void settle(void)
     run_until(rounds_reach, n + 2);
 }
 
+/* the main loop run for ms, timers due in it fired */
+static void spin(guint ms)
+{
+    gint64 end = g_get_monotonic_time() + (gint64)ms * 1000;
+
+    while (g_get_monotonic_time() < end)
+        g_main_context_iteration(NULL, FALSE) || (g_usleep(1000), TRUE);
+}
+
 /* the last round's answer acted on too: nothing more is asked after it */
 static void drain(void)
 {
@@ -884,6 +893,8 @@ static void ready_cb(ImsPdn *pdn, gpointer data)
     ready_calls++;
 }
 
+static gboolean ready_reach(guint n) { return ready_calls >= n; }
+
 /* attached on LTE, or not known yet; told when that changes */
 static void test_lte_ready(void)
 {
@@ -967,6 +978,7 @@ static void test_activate_refused(void)
 static void test_active_told(void)
 {
     ImsPdn *pdn;
+    gint64 t0, t1;
 
     set_ctx(FALSE, NULL, NULL, NULL);
     set_off(TRUE, FALSE);
@@ -984,10 +996,41 @@ static void test_active_told(void)
     g_assert_cmpuint(ready_calls, ==, 1);
     settle();
     g_assert_cmpuint(ready_calls, ==, 1);
+    /* gone: active a while yet (the network moving the PDN), then told */
     set_ctx(FALSE, NULL, NULL, NULL);
     settle();
+    g_assert_true(ims_pdn_active(pdn));
+    g_assert_cmpuint(ready_calls, ==, 1);
+    run_until(ready_reach, 2);
     g_assert_false(ims_pdn_active(pdn));
     g_assert_cmpuint(ready_calls, ==, 2);
+    /* back while settling: active all along, the settling over */
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    settle();
+    g_assert_cmpuint(ready_calls, ==, 3);
+    /* gone, back and gone again within PDN_SETTLE_MS (1000 here): the
+     * settling counts from the last, not the first */
+    t0 = g_get_monotonic_time();
+    set_ctx(FALSE, NULL, NULL, NULL);
+    settle();
+    set_ctx(TRUE, "2001:db8:1:2::3", "2001:db8::5", NULL);
+    settle();
+    g_usleep((gulong)400 * 1000);
+    set_ctx(FALSE, NULL, NULL, NULL);
+    settle();
+    /* past the first's end, short of the last's */
+    t1 = g_get_monotonic_time();
+    if (t1 - t0 < (gint64)900 * 1000)
+        g_usleep((gulong)(t0 + (gint64)1200 * 1000 - t1));
+    spin(20);
+    if (g_get_monotonic_time() - t1 < (gint64)900 * 1000) {
+        g_assert_true(ims_pdn_active(pdn));
+        g_assert_cmpuint(ready_calls, ==, 3);
+    } else {
+        g_test_message("too slow here to tell the settlings apart");
+    }
+    run_until(ready_reach, 4);
+    g_assert_false(ims_pdn_active(pdn));
     set_off(FALSE, FALSE);
     stop(pdn);
 }
