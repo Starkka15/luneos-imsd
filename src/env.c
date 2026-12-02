@@ -207,15 +207,22 @@ ImsEnv *ims_env_from_pdn(GVariant *settings, GVariant *settings6, const char *co
         g_variant_lookup(settings6, "PrefixLength", "y", &plen6);
         g_variant_lookup(settings6, "ProxyCSCF", "^a&s", &proxies6);
     }
-    if (iface && *iface && !g_strcmp0(method, "static") && is_ipv4(addr)) {
-        /* IPv4 where the PDN has it */
+    gboolean v4 = iface && *iface && !g_strcmp0(method, "static") && is_ipv4(addr);
+    gboolean v6 = iface6 && *iface6 && global_ipv6(addr6);
+
+    if (v4)
         take_pcscfs(env, AF_INET, (const char *const *)proxies, pcscf);
+    if (v4 && (env->n_pcscf || !v6)) {
+        /* IPv4 where the PDN has it and an IPv4 P-CSCF is known (or there is
+         * no IPv6 to try instead) */
         env->iface = g_strdup(iface);
         env->vip = g_strdup(addr);
         env->gateway = is_ipv4(gw) ? g_strdup(gw) : NULL;
         env->prefix = netmask_prefix(mask);
-    } else if (iface6 && *iface6 && global_ipv6(addr6)) {
-        /* An IPv6-only PDN (Odido's). No gateway: the IMS PDN is a
+    } else if (v6) {
+        /* An IPv6-only PDN (Odido's), or a dual-stack one with no IPv4
+         * P-CSCF: Odido answers an IPv4 or IPv4v6 request with an IPv4
+         * address but gives its P-CSCFs only by DHCPv6. No gateway: the IMS PDN is a
          * point-to-point link (rmnet, ccmni) where a route out of the
          * interface reaches the network, and the gateway oFono gives is a
          * link-local one that changes with every activation. */

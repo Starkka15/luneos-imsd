@@ -318,6 +318,11 @@ static void added(GObject *src, GAsyncResult *res, gpointer data)
     call(pdn, path, "org.ofono.ConnectionContext", "SetProperty",
          g_variant_new("(sv)", "AccessPointName", g_variant_new_string(pdn->apn)), NULL,
          set_done);
+    /* IPv4v6, as GSMA IR.92 has the UE ask for the IMS PDN; oFono's default
+     * is IPv4 only, which Odido answers with an IPv4 address and no P-CSCF
+     * (it gives them by DHCPv6 only) */
+    call(pdn, path, "org.ofono.ConnectionContext", "SetProperty",
+         g_variant_new("(sv)", "Protocol", g_variant_new_string("dual")), NULL, set_done);
     g_variant_unref(v);
 }
 

@@ -318,6 +318,29 @@ static void test_env_pdn6(void)
     g_assert_cmpstr(env2->vip, ==, "10.1.2.3");
     g_assert_cmpstr(env2->pcscf[0], ==, "10.9.9.9");
     ims_env_free(env2);
+    /* a dual-stack PDN with no IPv4 P-CSCF anywhere (Odido): IPv6 */
+    {
+        static const char *const only6[] = { "2001:db8:0:3120::66", NULL };
+
+        env2 = ims_env_from_pdn(s4full, s6, only6, NULL);
+        g_assert_nonnull(env2);
+        g_assert_cmpstr(env2->iface, ==, "rmnet1");
+        g_assert_cmpstr(env2->vip, ==, "2001:db8:1:2::3");
+        g_assert_null(env2->gateway);
+        g_assert_cmpint(env2->n_pcscf, ==, 1);
+        g_assert_cmpstr(env2->pcscf[0], ==, "2001:db8:0:3120::66");
+        ims_env_free(env2);
+        /* ... and none yet for IPv6 either: NOT_FOUND, so DHCPv6 is asked */
+        g_assert_null(ims_env_from_pdn(s4full, s6, NULL, &e));
+        g_assert_error(e, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+        g_assert_nonnull(strstr(e->message, "IPv6"));
+        g_clear_error(&e);
+        /* IPv4 only and no P-CSCF: still NOT_FOUND for IPv4 */
+        g_assert_null(ims_env_from_pdn(s4full, NULL, only6, &e));
+        g_assert_error(e, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+        g_assert_nonnull(strstr(e->message, "IPv4"));
+        g_clear_error(&e);
+    }
     /* link-local, multicast, loopback, unspecified or IPv4: no usable address */
     {
         static const char *const bad[] = { "fe80::1", "ff02::1", "::1", "::", "10.1.2.3",
