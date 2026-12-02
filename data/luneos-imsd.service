@@ -6,7 +6,12 @@ After=luneos-vowifi.service ofono.service dbus.service
 Wants=luneos-vowifi.service
 
 [Service]
-ExecStart=/usr/sbin/luneos-imsd
+# Per-device options, e.g. IMSD_ARGS="--lte --prefer-lte" where the modem has
+# an LTE IMS PDN: written by luneos-device-config's 45-vowifi generator from
+# deviceinfo_vowifi_imsd_args. $IMSD_ARGS (not ${IMSD_ARGS}) so systemd splits
+# it into words; unset or absent, imsd runs with its defaults.
+EnvironmentFile=-/run/luneos-device/imsd.env
+ExecStart=/usr/sbin/luneos-imsd $IMSD_ARGS
 # The system PulseAudio's socket. The session's XDG_RUNTIME_DIR belongs to
 # the compositor's user: libpulse warned about it at every call's media
 # start before falling back to the system server.
