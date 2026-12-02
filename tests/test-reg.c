@@ -738,6 +738,84 @@ static void test_sim_busy(void)
     teardown_reg(reg);
 }
 
+static ImsReg *timed_reg;
+
+static gboolean reg_failed(guint unused)
+{
+    (void)unused;
+    return ims_reg_state(timed_reg) == IMS_REG_FAILED;
+}
+
+/* the main loop run for ms */
+static void run_for(guint ms)
+{
+    gint64 end = g_get_monotonic_time() + (gint64)ms * 1000;
+
+    while (g_get_monotonic_time() < end)
+        g_main_context_iteration(NULL, FALSE) || (g_usleep(1000), TRUE);
+}
+
+/* the first REGISTER over a fresh ePDG tunnel gives up after
+ * FRESH_TIMEOUT_S (1 s here); over LTE, or a tunnel that has answered,
+ * the full RESPONSE_TIMEOUT_S */
+static void test_fresh_timeout(void)
+{
+    ImsEnv *epdg = tunnel(), *lte = lte6();
+    gint64 t0;
+    guint before;
+
+    timed_reg = setup(NULL);
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    t0 = g_get_monotonic_time();
+    ims_reg_start(timed_reg, epdg);
+    g_assert_cmpint(ims_reg_state(timed_reg), ==, IMS_REG_REGISTERING);
+    spin_until(reg_failed, 0);
+    g_assert_cmpint(g_get_monotonic_time() - t0, >=, (gint64)900 * 1000);
+    g_assert_nonnull(strstr(logged->str, "no response from the P-CSCF"));
+    g_assert_false(ims_reg_heard(timed_reg));
+    teardown_reg(timed_reg);
+
+    /* over LTE: still waiting well past it */
+    timed_reg = setup(NULL);
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(timed_reg, lte);
+    run_for(2500);
+    g_assert_cmpint(ims_reg_state(timed_reg), ==, IMS_REG_REGISTERING);
+    teardown_reg(timed_reg);
+
+    /* the tunnel answered once: its next first REGISTER waits in full */
+    timed_reg = setup(NULL);
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(timed_reg, epdg);
+    answer(503, "Service Unavailable", NULL);
+    g_assert_cmpint(ims_reg_state(timed_reg), ==, IMS_REG_FAILED);
+    /* the retry, brought forward as a usable modem does */
+    before = sends;
+    watch_func(watch_data);
+    spin_until(sends_reach, before + 1);
+    g_assert_cmpint(ims_reg_state(timed_reg), ==, IMS_REG_REGISTERING);
+    g_assert_true(ims_reg_heard(timed_reg));
+    run_for(2500);
+    g_assert_cmpint(ims_reg_state(timed_reg), ==, IMS_REG_REGISTERING);
+    teardown_reg(timed_reg);
+
+    /* and so does the protected REGISTER after the 401 */
+    timed_reg = setup(NULL);
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(timed_reg, epdg);
+    challenge();
+    g_assert_cmpint(ims_reg_state(timed_reg), ==, IMS_REG_REGISTERING);
+    run_for(2500);
+    g_assert_cmpint(ims_reg_state(timed_reg), ==, IMS_REG_REGISTERING);
+    teardown_reg(timed_reg);
+    ims_env_free(epdg);
+    ims_env_free(lte);
+}
+
 /* any answer over the bearer counts as heard, until another is given */
 static void test_heard(void)
 {
@@ -1000,6 +1078,7 @@ int main(int argc, char **argv)
     g_test_add_func("/reg/switch-to-nothing", test_switch_to_nothing);
     g_test_add_func("/reg/sim-busy", test_sim_busy);
     g_test_add_func("/reg/heard", test_heard);
+    g_test_add_func("/reg/fresh-timeout", test_fresh_timeout);
     g_test_add_func("/reg/switch-to-nothing-unregistered", test_switch_to_nothing_unregistered);
     g_test_add_func("/reg/switch-then-stop", test_switch_then_stop);
     g_test_add_func("/reg/switch-no-answer", test_switch_no_answer);

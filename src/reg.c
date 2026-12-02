@@ -21,6 +21,15 @@
 
 #define UDP_LIMIT 1300                 /* TS 24.229 / RFC 3261 18.1.1 */
 #define RESPONSE_TIMEOUT_S 32          /* 64*T1 */
+/* The first REGISTER over an ePDG tunnel nothing has been heard over yet.
+ * Odido answers it with a 401 in under 0.5 s; a tunnel with no ESP
+ * downlink (it happens) answers never, and 32 s of waiting for that was
+ * most of the ~46 s unregistered before the tunnel was set up again.
+ * 10 s is 20 times the usual answer and leaves room for a slow ePDG, while
+ * a tunnel that has carried an answer keeps the full 64*T1. */
+#ifndef FRESH_TIMEOUT_S
+#define FRESH_TIMEOUT_S 10
+#endif
 #define BACKOFF_MIN_S 60
 #define BACKOFF_MAX_S 3600
 /* a modem or SIM that became usable: retry after this, so the burst of
@@ -237,6 +246,17 @@ static void fail(ImsReg *reg, gboolean rejection, const char *why)
 
 static void start_next(ImsReg *reg);
 
+/* how long to wait for the answer to a REGISTER sent as step */
+static guint response_wait(const ImsReg *reg, Step step)
+{
+    if (step == STEP_DEREGISTER)
+        return 4;
+    /* nothing heard over the tunnel: only the first REGISTER can be out */
+    if (!reg->heard && reg->env && reg->env->bearer == IMS_BEARER_EPDG)
+        return FRESH_TIMEOUT_S;
+    return RESPONSE_TIMEOUT_S;
+}
+
 static gboolean response_timeout(gpointer data)
 {
     ImsReg *reg = data;
@@ -384,8 +404,7 @@ static void send_register(ImsReg *reg, Step step)
         return;
     }
     clear_timer(&reg->timeout);
-    reg->timeout = g_timeout_add_seconds(step == STEP_DEREGISTER ? 4 : RESPONSE_TIMEOUT_S,
-                                         response_timeout, reg);
+    reg->timeout = g_timeout_add_seconds(response_wait(reg, step), response_timeout, reg);
 }
 
 static void send_resync(ImsReg *reg, const guint8 auts[14])
