@@ -369,6 +369,8 @@ const char *ims_bearer_name(ImsBearer bearer);
 ImsBearer ims_reg_bearer(ImsReg *reg);
 /* any answer over the current bearer since it was given */
 gboolean ims_reg_heard(ImsReg *reg);
+/* a request over the registration's flow went unanswered: register anew */
+void ims_reg_flow_failed(ImsReg *reg, const char *why);
 /* the cell we are on, NULL when not known; and P-Access-Network-Info */
 void ims_reg_set_cell(ImsReg *reg, const ImsCell *cell);
 char *ims_reg_pani(ImsReg *reg);

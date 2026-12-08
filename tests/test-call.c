@@ -64,6 +64,14 @@ gboolean ims_reg_reply(ImsReg *r, ImsTpKind kind, const char *peer, guint16 ppor
     return TRUE;
 }
 
+static guint flow_failures;
+
+void ims_reg_flow_failed(ImsReg *r, const char *why)
+{
+    (void)r; (void)why;
+    flow_failures++;
+}
+
 ImsMedia *ims_media_new(const char *vip, GError **error)
 {
     (void)vip; (void)error;
@@ -135,6 +143,7 @@ static ImsCalls *setup(void)
     events = g_string_new(NULL);
     listed = g_array_new(FALSE, FALSE, sizeof(guint));
     disc_unlisted = 0;
+    flow_failures = 0;
     media_starts = 0;
     media_stops = 0;
     return ims_calls_new(&fake_reg, changed, disconnected, NULL, NULL);
@@ -1508,6 +1517,48 @@ static void run_until_sent(guint n, guint secs)
             g_usleep(10000);
 }
 
+/* run the main loop for secs */
+static void run_for(guint secs)
+{
+    gint64 end = g_get_monotonic_time() + (gint64)secs * G_USEC_PER_SEC;
+
+    while (g_get_monotonic_time() < end)
+        if (!g_main_context_iteration(NULL, FALSE))
+            g_usleep(10000);
+}
+
+/* An INVITE that hears nothing, not even a 100, fails at Timer B, and the
+ * registration is made anew: on Odido the flow to the P-CSCF had gone,
+ * and the call stayed "dialing" for 2.5 min. */
+static void test_invite_unanswered(void)
+{
+    ImsCalls *calls = setup();
+
+    g_assert_cmpuint(ims_calls_dial(calls, "+31600000000", NULL), ==, 1);
+    run_for(TIMER_B_TEST_S + 2);
+    g_assert_nonnull(strstr(events->str, "disc:1:error "));
+    g_assert_cmpuint(listed->len, ==, 0);
+    g_assert_cmpuint(flow_failures, ==, 1);
+    teardown(calls);
+}
+
+/* A 100 Trying is an answer: the call rings on as long as it likes. */
+static void test_invite_heard(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *invite = NULL, *trying = NULL;
+
+    g_assert_cmpuint(ims_calls_dial(calls, "+31600000000", NULL), ==, 1);
+    invite = g_strdup(last_sent());
+    trying = invite_response(invite, 100, "Trying", NULL, NULL);
+    feed(trying);
+    run_for(TIMER_B_TEST_S + 2);
+    g_assert_null(strstr(events->str, "disc:"));
+    g_assert_cmpuint(listed->len, ==, 1);
+    g_assert_cmpuint(flow_failures, ==, 0);
+    teardown(calls);
+}
+
 /* the conference-info SUBSCRIBE goes inside the focus's dialog, and is
  * refreshed before it runs out */
 static void test_conference_subscribe_in_dialog(void)
@@ -1651,5 +1702,7 @@ int main(int argc, char **argv)
     g_test_add_func("/call/conference-needs-two", test_conference_needs_two);
     g_test_add_func("/call/conference-party-by-asserted-number",
                     test_conference_party_by_asserted_number);
+    g_test_add_func("/call/invite-unanswered", test_invite_unanswered);
+    g_test_add_func("/call/invite-heard", test_invite_heard);
     return g_test_run();
 }

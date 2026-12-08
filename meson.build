@@ -83,7 +83,7 @@ test('sms', test_sms)
 
 # call.c with a fake registration and fake media
 test_call = executable('test-call', 'tests/test-call.c', 'src/call.c',
-  c_args : '-DFOCUS_TIMER_F_S=1',
+  c_args : ['-DFOCUS_TIMER_F_S=1', '-DTIMER_B_S=1', '-DTIMER_B_TEST_S=1'],
   link_with : core, dependencies : [glib, gio, osip],
   include_directories : include_directories('src'))
 test('call', test_call)

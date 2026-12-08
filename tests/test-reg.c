@@ -654,6 +654,65 @@ static gboolean spin_for(gboolean (*cond)(guint), guint n)
 }
 #define spin_until(cond, n) g_assert_true(spin_for((cond), (n)))
 
+static void run_for(guint ms);
+
+/* A request over the registration went unanswered (an INVITE's Timer B):
+ * registered anew at once, with a new Call-ID, as a restart of imsd would,
+ * not after a backoff; and the new registration goes through. */
+static void test_flow_failed(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+    g_autofree char *old_cid = NULL, *new_cid = NULL;
+    guint before;
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_start(reg, env);
+    register_fully();
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+    old_cid = sent_header("Call-ID");
+    before = sends;
+    ims_reg_flow_failed(reg, "an INVITE went unanswered");
+    /* from an idle: the caller may be ending a call */
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+    g_assert_cmpuint(sends, ==, before);
+    spin_until(sends_reach, before + 1);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+    g_assert_nonnull(strstr(logged->str, "an INVITE went unanswered: registering anew"));
+    new_cid = sent_header("Call-ID");
+    g_assert_cmpstr(new_cid, !=, old_cid);
+    g_assert_null(sent_header("Security-Verify"));  /* an initial REGISTER */
+    register_fully();
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERED);
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
+/* Not registered, or a REGISTER already out: nothing to do. */
+static void test_flow_failed_not_registered(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+    guint before;
+
+    sim_ok = TRUE;
+    tp_ok = TRUE;
+    ims_reg_flow_failed(reg, "nothing");        /* no tunnel yet */
+    ims_reg_start(reg, env);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+    before = sends;
+    ims_reg_flow_failed(reg, "registering");
+    run_for(200);
+    g_assert_cmpuint(sends, ==, before);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_REGISTERING);
+    g_assert_null(strstr(logged->str, "registering anew"));
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
 /* the SIM busy with luneos-vowifi's EAP-AKA: not a failure, the REGISTER
  * again shortly (50 ms here); too often, a failure after all */
 static void test_sim_busy(void)
@@ -1079,6 +1138,8 @@ int main(int argc, char **argv)
     g_test_add_func("/reg/sim-busy", test_sim_busy);
     g_test_add_func("/reg/heard", test_heard);
     g_test_add_func("/reg/fresh-timeout", test_fresh_timeout);
+    g_test_add_func("/reg/flow-failed", test_flow_failed);
+    g_test_add_func("/reg/flow-failed-not-registered", test_flow_failed_not_registered);
     g_test_add_func("/reg/switch-to-nothing-unregistered", test_switch_to_nothing_unregistered);
     g_test_add_func("/reg/switch-then-stop", test_switch_then_stop);
     g_test_add_func("/reg/switch-no-answer", test_switch_no_answer);

@@ -63,6 +63,7 @@ typedef struct {
     guint32 invite_cseq;
     gboolean confirmed;
     gboolean cancelled;              /* MO: CANCEL sent */
+    guint timer_b;                   /* MO: the INVITE has heard nothing yet */
     GHashTable *pracked;             /* MO: "to-tag rseq" already PRACKed */
 
     /* MT: the INVITE, for its responses */
@@ -475,6 +476,8 @@ static void call_free(Call *c)
     g_free(c->party_uri);
     if (c->sub_timer)
         g_source_remove(c->sub_timer);
+    if (c->timer_b)
+        g_source_remove(c->timer_b);
     if (c->focus_timer)
         g_source_remove(c->focus_timer);
     g_queue_clear_full(&c->focus_q, focus_req_free);
@@ -521,6 +524,35 @@ static void end_call(Call *c, ImsCallEnd why)
     if (calls->disconnected)
         calls->disconnected(calls, id, why, calls->user_data);
     changed(calls);
+}
+
+/* RFC 3261 17.1.1.2, Timer B: an INVITE that has heard nothing, not even a
+ * 100 Trying, in 64*T1 has failed. The P-CSCF answers one in some 20 ms,
+ * and over TCP nothing is sent again, so that much silence means the flow
+ * to it is gone though the registration still looks good (Odido, after
+ * the ePDG tunnel was set up anew: "dialing" for 2.5 min, then a 480).
+ * The call fails, and the registration is made anew. */
+#ifndef TIMER_B_S
+#define TIMER_B_S 32
+#endif
+
+static gboolean timer_b_fired(gpointer data)
+{
+    Call *c = data;
+    ImsReg *reg = c->calls->reg;
+
+    c->timer_b = 0;
+    g_message("call %u: no answer to the INVITE in %d s", c->id, TIMER_B_S);
+    end_call(c, c->cancelled ? IMS_CALL_END_LOCAL : IMS_CALL_END_ERROR);
+    ims_reg_flow_failed(reg, "an INVITE went unanswered");
+    return G_SOURCE_REMOVE;
+}
+
+static void start_timer_b(Call *c)
+{
+    if (c->timer_b)
+        g_source_remove(c->timer_b);
+    c->timer_b = g_timeout_add_seconds(TIMER_B_S, timer_b_fired, c);
 }
 
 /* everything the media pipeline is built from */
@@ -1458,6 +1490,10 @@ static void mo_response(Call *c, osip_message_t *msg)
     }
     if ((guint32)strtoul(msg->cseq->number, NULL, 10) != c->invite_cseq)
         return;
+    if (c->timer_b) {
+        g_source_remove(c->timer_b);   /* heard: the transaction proceeds */
+        c->timer_b = 0;
+    }
     if (code > 100 && !strstr(c->to_hdr, ";tag=") &&
         osip_to_get_tag(msg->to, &tag) == 0 && tag && tag->gvalue) {
         char *t = g_strdup_printf("%s;tag=%s", c->to_hdr, tag->gvalue);
@@ -1854,6 +1890,7 @@ static void dial_held(ImsCalls *calls, gboolean ok, gpointer data)
         end_call(c, IMS_CALL_END_ERROR);
         return;
     }
+    start_timer_b(c);
     g_message("call %u: dialing", c->id);
 }
 
@@ -1928,6 +1965,7 @@ guint ims_calls_dial(ImsCalls *calls, const char *number, GError **error)
         return 0;
     }
     calls->calls = g_list_append(calls->calls, c);
+    start_timer_b(c);
     g_message("call %u: dialing", c->id);
     changed(calls);
     return c->id;
@@ -2182,6 +2220,7 @@ static gboolean merge_focus(ImsCalls *calls)
     }
     calls->calls = g_list_append(calls->calls, c);
     calls->conf = c;
+    start_timer_b(c);
     g_message("conference: INVITE to %s", factory);
     return TRUE;
 }
