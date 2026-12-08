@@ -830,7 +830,9 @@ static void test_fresh_timeout(void)
     ims_reg_start(timed_reg, epdg);
     g_assert_cmpint(ims_reg_state(timed_reg), ==, IMS_REG_REGISTERING);
     spin_until(reg_failed, 0);
-    g_assert_cmpint(g_get_monotonic_time() - t0, >=, (gint64)900 * 1000);
+    /* g_timeout_add_seconds() rounds down to a whole second when within
+     * 250 ms of one: 1 s can be 750 ms */
+    g_assert_cmpint(g_get_monotonic_time() - t0, >=, (gint64)740 * 1000);
     g_assert_nonnull(strstr(logged->str, "no response from the P-CSCF"));
     g_assert_false(ims_reg_heard(timed_reg));
     teardown_reg(timed_reg);
