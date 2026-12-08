@@ -30,7 +30,7 @@ core = static_library('imsdcore', 'src/addr.c', 'src/auth.c', 'src/env.c', 'src/
 
 executable('luneos-imsd',
   'src/main.c', 'src/dhcp6.c', 'src/ofono.c', 'src/pdn.c', 'src/reg.c', 'src/sms.c', 'src/transport.c', 'src/xfrm.c',
-  'src/call.c', 'src/media.c', 'src/audiod.c',
+  'src/call.c', 'src/media.c', 'src/audiod.c', 'src/modemims.c',
   c_args : with_plugin ? ['-DIMSD_OFONO_PLUGIN=1'] : [],
   link_with : [core, aec],
   dependencies : [glib, gio, giounix, osip, gst, ls2],
@@ -111,6 +111,13 @@ test_pdn = executable('test-pdn', 'tests/test-pdn.c', 'src/pdn.c',
   link_with : core, dependencies : [glib, gio],
   include_directories : include_directories('src'))
 test('pdn', test_pdn)
+
+# the modem's own IMS through a fake oFono on a private bus (needs dbus-daemon)
+test_modemims = executable('test-modemims', 'tests/test-modemims.c', 'src/modemims.c',
+  c_args : ['-DMODEM_IMS_POLL_S=60', '-DMODEM_IMS_RETRY_S=1'],
+  link_with : core, dependencies : [glib, gio],
+  include_directories : include_directories('src'))
+test('modemims', test_modemims)
 
 # the SIM through a fake oFono on a private bus (needs dbus-daemon)
 test_ofono = executable('test-ofono', 'tests/test-ofono.c', 'src/ofono.c',
