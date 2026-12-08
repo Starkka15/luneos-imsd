@@ -24,6 +24,13 @@ aec = static_library('imsdaec', 'src/aec.cc', cpp_args : aec_args, dependencies 
 ofono = dependency('ofono', required : get_option('ofono_plugin'))
 binderext = dependency('libofonobinderpluginext', required : get_option('ofono_plugin'))
 with_plugin = ofono.found() and binderext.found()
+# The oFono plugin that shows imsd's calls beside the modem's own where
+# there is no ofono-binder-plugin (qmimodem): needs oFono's voicecall
+# extension API
+ofono_headers = ofono.partial_dependency(compile_args : true)
+with_vc_plugin = ofono.found() and cc.has_header_symbol('ofono/voicecall.h',
+  'ofono_voicecall_ext_register', dependencies : ofono_headers,
+  prefix : '#include <ofono/types.h>')
 
 core = static_library('imsdcore', 'src/addr.c', 'src/auth.c', 'src/env.c', 'src/sdp.c', 'src/amr.c', 'src/rp.c', 'src/netcfg.c',
   dependencies : [glib, gio])
@@ -64,6 +71,19 @@ if with_plugin
   test_plugin = executable('test-plugin', 'tests/test-plugin.c',
     dependencies : [glib, gio, ofono.partial_dependency(compile_args : true), binderext])
   test('plugin', test_plugin)
+endif
+
+# imsd's calls in oFono's voicecall atom of other modems
+if with_vc_plugin
+  shared_module('imsdvoicecall', 'ofono/imsd_voicecall.c',
+    name_prefix : '',
+    dependencies : [glib, gio, ofono_headers],
+    install : true,
+    install_dir : ofono.get_variable(pkgconfig : 'plugindir'))
+  # built into the test with oFono's side stubbed
+  test_vc_plugin = executable('test-voicecall-plugin', 'tests/test-voicecall-plugin.c',
+    dependencies : [glib, gio, ofono_headers])
+  test('voicecall-plugin', test_vc_plugin)
 endif
 
 test_auth = executable('test-auth', 'tests/test-auth.c',
