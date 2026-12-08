@@ -81,6 +81,9 @@ typedef struct {
     char *media_key;                 /* what the running media was started for */
     guint64 sdp_id;
     guint sdp_ver;
+    /* our offer went in a 200 to a re-INVITE without one: the far end's
+     * answer comes in its ACK (RFC 3264 5) */
+    gboolean offer_in_ok;
 
     /* our re-INVITE in flight (hold or resume): its branch is set while it is */
     char *reinvite_branch;
@@ -1638,6 +1641,12 @@ static void in_dialog(Call *c, osip_message_t *msg, ImsTpKind kind,
     if (!strcmp(m, "ACK")) {
         if (c->incoming && c->state == IMS_CALL_ACTIVE)
             c->confirmed = TRUE;
+        /* the answer to our offer: an answer, so not a hold of its own */
+        if (c->offer_in_ok && take_sdp(c, msg)) {
+            c->offer_in_ok = FALSE;
+            if (c->media_on)
+                start_media(c);        /* the far end moved */
+        }
         return;
     }
     if (!strcmp(m, "BYE")) {
@@ -1709,10 +1718,27 @@ static void in_dialog(Call *c, osip_message_t *msg, ImsTpKind kind,
                                     &c->remote, c->sdp_id, ++c->sdp_ver, held);
             if (c->media_on)
                 start_media(c);        /* the far end moved */
-        }
-        respond(calls, msg, 200, NULL, extra, answer, kind, peer, pport, lport);
-        if (answer)
+            respond(calls, msg, 200, NULL, extra, answer, kind, peer, pport, lport);
             remote_hold_changed(c);
+            return;
+        }
+        if (!strcmp(m, "INVITE")) {
+            /* A re-INVITE without an offer asks for ours, in the 200
+             * (RFC 3261 14.2): the call as it is, held or not. Odido sends
+             * one to a call we have just held when a second call is
+             * dialled, and ended the held call with a BYE when the 200
+             * came without SDP (2026-12-08). */
+            g_autofree char *offer = ims_sdp_reoffer(ims_reg_vip(calls->reg),
+                                                     ims_media_port(c->media), &c->remote,
+                                                     c->sdp_id, ++c->sdp_ver, held,
+                                                     !c->remote.send);
+
+            c->offer_in_ok = TRUE;
+            respond(calls, msg, 200, NULL, extra, offer, kind, peer, pport, lport);
+            return;
+        }
+        /* an UPDATE without an offer: a session refresh */
+        respond(calls, msg, 200, NULL, extra, NULL, kind, peer, pport, lport);
         return;
     }
     respond(calls, msg, !strcmp(m, "OPTIONS") || !strcmp(m, "NOTIFY") ||

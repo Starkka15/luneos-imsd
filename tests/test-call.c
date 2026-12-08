@@ -28,6 +28,7 @@ static GArray *listed;
 static guint disc_unlisted;
 static GString *events;           /* "state:<s> " and "media-start " in order */
 static guint media_starts;
+static guint16 media_port;          /* the far end's, as media last started */
 static guint media_stops;
 
 const char *ims_reg_vip(ImsReg *r) { (void)r; return "10.0.0.2"; }
@@ -82,8 +83,9 @@ guint16 ims_media_port(ImsMedia *m) { (void)m; return 40000; }
 
 gboolean ims_media_start(ImsMedia *m, const ImsSdpMedia *remote, GError **error)
 {
-    (void)m; (void)remote; (void)error;
+    (void)m; (void)error;
     media_starts++;
+    media_port = remote->port;
     g_string_append(events, "media-start ");
     return TRUE;
 }
@@ -499,6 +501,105 @@ static void test_hold_and_resume(void)
     g_assert_cmpint(done_ok, ==, 1);
     g_assert_cmpuint(media_starts, ==, 2);
     g_assert_true(g_str_has_suffix(events->str, "state:active media-start "));
+    teardown(calls);
+}
+
+static void feed_free(char *msg);
+
+/* a re-INVITE from the far end without SDP: it asks for our offer */
+static char *far_reinvite_no_sdp(guint cseq)
+{
+    return g_strdup_printf(
+        "INVITE sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKns%u\r\n"
+        "From: <sip:+31611111111@ims.example.org>;tag=far\r\n"
+        "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in1@far\r\nCSeq: %u INVITE\r\n"
+        "Contact: <sip:far@10.0.0.1:5060>\r\nSession-Expires: 7200;refresher=uac\r\n"
+        "Content-Length: 0\r\n\r\n", cseq, cseq);
+}
+
+/* the far end's ACK to our 200, with its answer when given */
+static char *far_ack(guint cseq, const char *body)
+{
+    return g_strdup_printf(
+        "ACK sip:me@10.0.0.2:5060 SIP/2.0\r\n"
+        "Via: SIP/2.0/TCP 10.0.0.1:5060;branch=z9hG4bKack%u\r\n"
+        "From: <sip:+31611111111@ims.example.org>;tag=far\r\n"
+        "To: <sip:me@ims.example.org>;tag=x\r\nCall-ID: in1@far\r\nCSeq: %u ACK\r\n"
+        "%sContent-Length: %zu\r\n\r\n%s", cseq, cseq,
+        body ? "Content-Type: application/sdp\r\n" : "", body ? strlen(body) : 0,
+        body ? body : "");
+}
+
+/* Odido, 2026-12-08: a call held, a second one dialled, and the network
+ * sent a re-INVITE without SDP on the held call. imsd's 200 had no SDP
+ * either, and the network ended the held call with a BYE. The 200 carries
+ * our offer, still holding the call; the answer in the ACK is taken. */
+static void test_reinvite_without_offer_held(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *reinvite = NULL, *ok = NULL;
+    g_autofree char *far_recvonly = sdp(30000, "recvonly");
+    g_autofree char *far_moved = sdp(30010, "recvonly");
+
+    incoming_answered(calls);
+    g_assert_true(ims_calls_hold(calls, 1, TRUE, NULL, NULL, NULL));
+    reinvite = g_strdup(last_sent());
+    ok = response_to(reinvite, 200, "OK", far_recvonly);
+    feed(ok);
+    g_assert_nonnull(strstr(events->str, "state:held"));
+    g_string_truncate(events, 0);
+
+    feed_free(far_reinvite_no_sdp(2));
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 200 "));
+    g_assert_nonnull(strstr(last_sent(), "Content-Type: application/sdp\r\n"));
+    g_assert_nonnull(strstr(last_sent(), "m=audio 40000 "));
+    g_assert_nonnull(strstr(last_sent(), "a=sendonly\r\n"));
+    g_assert_null(strstr(last_sent(), "a=sendrecv"));
+
+    /* the answer: taken, the call stays held, nothing started or ended */
+    feed_free(far_ack(2, far_moved));
+    g_assert_cmpstr(events->str, ==, "");
+    g_assert_cmpuint(media_starts, ==, 1);
+    {
+        GVariant *list = ims_calls_list(calls);
+
+        g_assert_cmpuint(g_variant_n_children(list), ==, 1);
+        g_variant_unref(list);
+    }
+
+    /* resumed: media to where the answer moved it */
+    g_assert_true(ims_calls_hold(calls, 1, FALSE, NULL, NULL, NULL));
+    g_clear_pointer(&reinvite, g_free);
+    g_clear_pointer(&ok, g_free);
+    reinvite = g_strdup(last_sent());
+    ok = response_to(reinvite, 200, "OK", NULL);
+    feed(ok);
+    g_assert_cmpuint(media_starts, ==, 2);
+    g_assert_cmpuint(media_port, ==, 30010);
+    teardown(calls);
+}
+
+/* the same on an active call: our offer sendrecv, and media moves to the
+ * port in the far end's answer; an ACK without SDP after it changes nothing */
+static void test_reinvite_without_offer_active(void)
+{
+    ImsCalls *calls = setup();
+    g_autofree char *far_moved = sdp(30020, "sendrecv");
+    g_autofree char *far_moved_again = sdp(30030, "sendrecv");
+
+    incoming_answered(calls);
+    g_assert_cmpuint(media_starts, ==, 1);
+    feed_free(far_reinvite_no_sdp(2));
+    g_assert_true(g_str_has_prefix(last_sent(), "SIP/2.0 200 "));
+    g_assert_nonnull(strstr(last_sent(), "a=sendrecv\r\n"));
+    feed_free(far_ack(2, far_moved));
+    g_assert_cmpuint(media_starts, ==, 2);
+    g_assert_cmpuint(media_port, ==, 30020);
+    /* only the answer to our offer is taken from an ACK */
+    feed_free(far_ack(3, far_moved_again));
+    g_assert_cmpuint(media_starts, ==, 2);
+    g_assert_cmpuint(media_port, ==, 30020);
     teardown(calls);
 }
 
@@ -1667,6 +1768,8 @@ int main(int argc, char **argv)
     g_test_add_func("/call/remote-hold-reported", test_remote_hold_reported);
     g_test_add_func("/call/own-hold-not-remote", test_own_hold_not_remote);
     g_test_add_func("/call/hold-and-resume", test_hold_and_resume);
+    g_test_add_func("/call/reinvite-without-offer-held", test_reinvite_without_offer_held);
+    g_test_add_func("/call/reinvite-without-offer-active", test_reinvite_without_offer_active);
     g_test_add_func("/call/hold-refused", test_hold_refused);
     g_test_add_func("/call/hold-481-ends-call", test_hold_481_ends_call);
     g_test_add_func("/call/hold-glare", test_hold_glare);
