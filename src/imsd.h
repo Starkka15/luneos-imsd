@@ -467,6 +467,10 @@ gssize ims_amr_oa_to_be(gboolean wb, const guint8 *in, gsize len,
                         guint8 *out, gsize size);
 GBytes *ims_amr_rtp_convert(gboolean wb, gboolean to_octet_aligned,
                             const guint8 *pkt, gsize len);
+/* an RTP packet of telephone-event payload type pt (RFC 4733 2.3): its
+ * key, whether it ends the event, and the event's RTP timestamp */
+gboolean ims_rtp_dtmf_event(const guint8 *pkt, gsize len, int pt, char *key,
+                            gboolean *end, guint32 *ts);
 
 /* RTP media through GStreamer */
 typedef struct _ImsMedia ImsMedia;
