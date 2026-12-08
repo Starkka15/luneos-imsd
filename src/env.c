@@ -434,6 +434,17 @@ gboolean ims_modem_ims_hold(ImsWfc wfc, gboolean modem_registered)
     return wfc == IMS_WFC_CELLULAR && modem_registered;
 }
 
+/* The tunnel held down for the modem's IMS goes some seconds later, and
+ * imsd hears of it later still: in between its registration over the
+ * ePDG still looked good, and a call dialled then went to imsd and failed
+ * (Error binding to address). So it leaves the ePDG at once, while the
+ * tunnel is still up to take the de-REGISTER; not during one of its
+ * calls, which keeps the tunnel until it is over. */
+gboolean ims_modem_ims_leave_epdg(ImsWfc wfc, gboolean modem_registered, gboolean imsd_calls)
+{
+    return ims_modem_ims_hold(wfc, modem_registered) && !imsd_calls;
+}
+
 /* luneos-vowifi stays down while the file names a running luneos-imsd */
 /* our pid, then the lines given, mode 0700 for the directory */
 static gboolean pid_file_write(const char *path, const char *extra, GError **error)

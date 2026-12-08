@@ -598,9 +598,13 @@ static void switch_bearer(Imsd *d)
     gboolean wait_lte = wait_for_lte(d);
     gboolean wait_epdg = ims_wait_for_epdg(d->prefer_lte, d->pending && !d->epdg_given_up,
                                            d->env != NULL, d->in_call);
+    /* the modem's own IMS registered, cellular first */
+    gboolean modem_has_ims = d->mims &&
+        ims_modem_ims_leave_epdg(ims_modem_ims_preference(d->mims),
+                                 ims_modem_ims_registered(d->mims), d->in_call);
     const ImsEnv *want = wait_lte || wait_epdg
                              ? NULL
-                             : ims_bearer_choose(d->epdg_given_up ? NULL : d->env,
+                             : ims_bearer_choose(d->epdg_given_up || modem_has_ims ? NULL : d->env,
                                                  d->lte_given_up ? NULL : d->lte,
                                                  d->prefer_lte);
     gboolean old_up;
@@ -616,6 +620,7 @@ static void switch_bearer(Imsd *d)
     if (!want) {
         g_message(wait_lte ? "off the ePDG until the LTE IMS PDN is up"
                   : wait_epdg ? "off LTE until the ePDG tunnel is up"
+                  : modem_has_ims ? "off the ePDG: the modem's own IMS is registered"
                               : "no bearer for IMS");
         /* off the ePDG for LTE: its binding de-registered first */
         ims_reg_switch(d->reg, NULL, old_up);

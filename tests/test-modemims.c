@@ -70,6 +70,13 @@ static void test_hold(void)
     g_assert_false(ims_modem_ims_hold(IMS_WFC_CELLULAR, FALSE));
     g_assert_false(ims_modem_ims_hold(IMS_WFC_WIFI, TRUE));
     g_assert_false(ims_modem_ims_hold(IMS_WFC_WIFI_ONLY, TRUE));
+
+    /* imsd off the ePDG with it, but not during one of its calls */
+    g_assert_true(ims_modem_ims_leave_epdg(IMS_WFC_CELLULAR, TRUE, FALSE));
+    g_assert_false(ims_modem_ims_leave_epdg(IMS_WFC_CELLULAR, TRUE, TRUE));
+    g_assert_false(ims_modem_ims_leave_epdg(IMS_WFC_CELLULAR, FALSE, FALSE));
+    g_assert_false(ims_modem_ims_leave_epdg(IMS_WFC_WIFI, TRUE, FALSE));
+    g_assert_false(ims_modem_ims_leave_epdg(IMS_WFC_WIFI_ONLY, TRUE, FALSE));
 }
 
 /* ------------------------------------------------------- the fake oFono */

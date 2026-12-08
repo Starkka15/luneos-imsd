@@ -163,6 +163,8 @@ gboolean ims_modem_ims_wanted(ImsWfc wfc, gboolean epdg_up);
 gboolean ims_modem_ims_switch_now(gboolean on, gboolean modem_calls, gboolean imsd_calls);
 /* cellular first: the ePDG tunnel held down while the modem is registered */
 gboolean ims_modem_ims_hold(ImsWfc wfc, gboolean modem_registered);
+/* and imsd off the ePDG at once, not when the tunnel is gone */
+gboolean ims_modem_ims_leave_epdg(ImsWfc wfc, gboolean modem_registered, gboolean imsd_calls);
 
 /* The modem's own IMS through oFono (modemims.c). changed runs when its
  * registration, the preference or the modem's calls change. */
