@@ -1391,7 +1391,9 @@ static void invite_response(Call *c, int code, const char *sdp)
     g_string_append_printf(extra, "Contact: %s\r\nAllow: " CALL_ALLOW "\r\n", contact);
     if (code > 100 && code < 200 && c->reliable_18x)
         g_string_append_printf(extra, "Require: 100rel\r\nRSeq: %u\r\n", ++c->rseq);
-    if (code >= 200 && code < 300) {
+    /* TS 24.229 5.1.4.1: in every response to the INVITE but the 100; AT&T
+     * CANCELs a call whose 180 lacks it ("480 Invalid Location") */
+    if (code > 100 && code < 300) {
         g_autofree char *pani = ims_reg_pani(c->calls->reg);
 
         g_string_append_printf(extra, "P-Access-Network-Info: %s\r\n", pani);
