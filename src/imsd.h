@@ -214,6 +214,7 @@ typedef struct {
     char *mnc;
     char *imei;
     char *usim;                     /* USimApplication object path */
+    char *isim;                     /* ISimApplication object path, if the card has one */
 } ImsSim;
 
 ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error);

@@ -129,11 +129,16 @@ ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error)
     if (!apps)
         goto fail;
     g_variant_get(apps, "(a{oa{sv}})", &it);
-    while (!sim->usim && g_variant_iter_next(it, "{&o@a{sv}}", &path, &ap)) {
+    while (g_variant_iter_next(it, "{&o@a{sv}}", &path, &ap)) {
         const char *type = NULL;
 
-        if (g_variant_lookup(ap, "Type", "&s", &type) && !g_strcmp0(type, "Umts"))
+        if (g_variant_lookup(ap, "Type", "&s", &type) && !g_strcmp0(type, "Umts")
+            && !sim->usim)
             sim->usim = g_strdup(path);
+        /* TS 33.203: IMS AKA runs on the ISIM when the card has one; its key
+         * can differ from the USIM's (AT&T: the USIM answers 98 62) */
+        if (type && !g_strcmp0(type, "Ims") && !sim->isim)
+            sim->isim = g_strdup(path);
         g_variant_unref(ap);
     }
     g_variant_iter_free(it);
@@ -168,6 +173,7 @@ void ims_sim_free(ImsSim *sim)
     g_free(sim->mnc);
     g_free(sim->imei);
     g_free(sim->usim);
+    g_free(sim->isim);
     g_free(sim);
 }
 
@@ -249,8 +255,10 @@ void ims_sim_aka(GDBusConnection *bus, const ImsSim *sim,
 
     call->done = done;
     call->user_data = user_data;
-    g_dbus_connection_call(bus, OFONO, sim->usim, "org.ofono.USimApplication",
-                           "UmtsAuthenticate", args, G_VARIANT_TYPE("(a{say})"),
+    g_dbus_connection_call(bus, OFONO, sim->isim ? sim->isim : sim->usim,
+                           sim->isim ? "org.ofono.ISimApplication"
+                                     : "org.ofono.USimApplication",
+                           sim->isim ? "ImsAuthenticate" : "UmtsAuthenticate", args, G_VARIANT_TYPE("(a{say})"),
                            G_DBUS_CALL_FLAGS_NONE, 30000, NULL, aka_done, call);
 }
 
