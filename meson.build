@@ -37,7 +37,7 @@ core = static_library('imsdcore', 'src/addr.c', 'src/auth.c', 'src/env.c', 'src/
 
 executable('luneos-imsd',
   'src/main.c', 'src/dhcp6.c', 'src/ofono.c', 'src/pdn.c', 'src/reg.c', 'src/sms.c', 'src/transport.c', 'src/xfrm.c',
-  'src/call.c', 'src/media.c', 'src/audiod.c', 'src/modemims.c',
+  'src/call.c', 'src/media.c', 'src/audiod.c', 'src/modemims.c', 'src/tones.c',
   c_args : with_plugin ? ['-DIMSD_OFONO_PLUGIN=1'] : [],
   link_with : [core, aec],
   dependencies : [glib, gio, giounix, osip, gst, ls2],

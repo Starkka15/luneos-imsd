@@ -484,6 +484,11 @@ void ims_media_stop(ImsMedia *m);
 void ims_media_rx_stats(ImsMedia *m, guint *received, guint64 *played);
 void ims_media_free(ImsMedia *m);
 
+/* tones.c: ringback and keypad tones played on the phone itself */
+void ims_tones_ringback(gboolean on);
+void ims_tones_dtmf(char key, gboolean start);
+void ims_tones_stop(void);
+
 /* Voice calls */
 typedef enum {
     IMS_CALL_DIALING,

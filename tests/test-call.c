@@ -103,6 +103,11 @@ void ims_media_stop(ImsMedia *m)
     g_string_append(events, "media-stop ");
 }
 void ims_media_free(ImsMedia *m) { (void)m; }
+
+/* the local tones (tones.c) play through GStreamer: no-ops here */
+void ims_tones_ringback(gboolean on) { (void)on; }
+void ims_tones_dtmf(char key, gboolean start) { (void)key; (void)start; }
+void ims_tones_stop(void) { }
 void ims_audiod_report(const char *lines_json) { (void)lines_json; }
 
 /* --------------------------------------------------------- the calls */

@@ -413,6 +413,8 @@ static void set_state(Call *c, ImsCallState s)
     g_message("%s %u: %s -> %s", c->is_conf ? "conference" : "call", c->id,
               ims_call_state_name(c->state), ims_call_state_name(s));
     c->state = s;
+    if (s != IMS_CALL_ALERTING)
+        ims_tones_ringback(FALSE);
     if (c->is_conf && (s == IMS_CALL_ACTIVE || s == IMS_CALL_HELD)) {
         /* the parties go with it */
         for (GList *l = c->calls->calls; l; l = l->next) {
@@ -504,6 +506,9 @@ static void end_call(Call *c, ImsCallEnd why)
     /* out of the list first: a failed merge's undo must not find it */
     merge_call_gone(calls, c);
     call_free(c);                     /* fails a request still in flight */
+    ims_tones_ringback(FALSE);
+    if (!calls->calls)
+        ims_tones_stop();
     if (conf) {
         /* the parties were the conference */
         GList *l = calls->calls;
@@ -1522,6 +1527,14 @@ static void mo_response(Call *c, osip_message_t *msg)
             send_prack(c, msg, (guint32)strtoul(rseq, NULL, 10));
         if (code == 180 || code == 183)
             set_state(c, IMS_CALL_ALERTING);
+        if (code == 180) {
+            /* 3GPP TS 24.628: the UE plays the ringing tone itself on a
+             * 180 unless the network authorizes early media */
+            g_autofree char *pem = hdr(msg, "p-early-media", 0);
+
+            if (!pem || (!strstr(pem, "sendrecv") && !strstr(pem, "sendonly")))
+                ims_tones_ringback(TRUE);
+        }
         return;
     }
     if (code >= 200 && code < 300) {
@@ -2389,6 +2402,7 @@ static gboolean dtmf_step(gpointer data)
     }
     if (calls->dtmf_down) {
         ims_media_dtmf(c->media, 0, FALSE);
+        ims_tones_dtmf(0, FALSE);
         calls->dtmf_down = FALSE;
         if (calls->dtmf_queue->len)
             calls->dtmf_timer = g_timeout_add(DTMF_GAP_MS, dtmf_step, calls);
@@ -2400,6 +2414,7 @@ static gboolean dtmf_step(gpointer data)
         g_string_erase(calls->dtmf_queue, 0, 1);
         if (ims_media_dtmf(c->media, key, TRUE)) {
             g_message("call %u: DTMF %c", c->id, key);
+            ims_tones_dtmf(key, TRUE);
             calls->dtmf_down = TRUE;
             calls->dtmf_timer = g_timeout_add(DTMF_TONE_MS, dtmf_step, calls);
             break;
