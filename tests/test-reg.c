@@ -356,6 +356,29 @@ static void test_usable_retries_now(void)
     teardown_reg(reg);
 }
 
+/* back on LTE after losing coverage: a failed registration retries now,
+ * and only a failed one */
+static void test_retry_now(void)
+{
+    ImsReg *reg = setup(NULL);
+    ImsEnv *env = tunnel();
+
+    ims_reg_retry_now(reg, "on LTE again");          /* idle: nothing */
+    g_assert_null(strstr(logged->str, "on LTE again"));
+    ims_reg_start(reg, env);
+    g_assert_cmpint(ims_reg_state(reg), ==, IMS_REG_FAILED);
+    run_until_reads(2, 600);
+    g_assert_cmpuint(sim_reads, ==, 1);
+    sim_ok = TRUE;
+    ims_reg_retry_now(reg, "on LTE again");
+    run_until_reads(2, 3000);
+    g_assert_cmpuint(sim_reads, ==, 2);
+    g_assert_nonnull(strstr(logged->str, "on LTE again: retrying now"));
+
+    ims_env_free(env);
+    teardown_reg(reg);
+}
+
 /* A burst of changes is one retry, and the backoff starts over */
 static void test_usable_resets_backoff(void)
 {
@@ -1123,6 +1146,7 @@ int main(int argc, char **argv)
                       log_handler, NULL);
     g_test_add_func("/reg/watch-lifetime", test_watch_lifetime);
     g_test_add_func("/reg/usable-retries-now", test_usable_retries_now);
+    g_test_add_func("/reg/retry-now", test_retry_now);
     g_test_add_func("/reg/usable-resets-backoff", test_usable_resets_backoff);
     g_test_add_func("/reg/usable-without-tunnel", test_usable_without_tunnel);
     g_test_add_func("/reg/usable-while-registering", test_usable_while_registering);

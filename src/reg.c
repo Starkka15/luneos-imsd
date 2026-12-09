@@ -209,16 +209,19 @@ static gboolean retry_cb(gpointer data)
  * a registration waiting out its backoff tries again now, from the
  * shortest backoff. One rejected too often has no retry timer: it waits
  * for a new tunnel. */
-static void modem_usable(gpointer data)
+void ims_reg_retry_now(ImsReg *reg, const char *why)
 {
-    ImsReg *reg = data;
-
-    if (reg->state != IMS_REG_FAILED || !reg->timer)
+    if (!reg || reg->state != IMS_REG_FAILED || !reg->timer)
         return;
-    g_message("modem or SIM usable: retrying now");
+    g_message("%s: retrying now", why);
     clear_timer(&reg->timer);
     reg->backoff = BACKOFF_MIN_S;
     reg->timer = g_timeout_add(MODEM_KICK_MS, retry_cb, reg);
+}
+
+static void modem_usable(gpointer data)
+{
+    ims_reg_retry_now(data, "modem or SIM usable");
 }
 
 static void fail(ImsReg *reg, gboolean rejection, const char *why)

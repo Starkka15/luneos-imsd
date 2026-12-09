@@ -73,6 +73,9 @@ gboolean ims_sip_host_is(const char *host, const char *addr);
  * undone */
 gboolean ims_netcfg_up(ImsEnv *env, GError **error);
 void ims_netcfg_down(const ImsEnv *env);
+/* the PDN's address (vip) still on its interface: the modem may hand the
+ * bearer a new one, and whoever owns the interface swaps it under us */
+gboolean ims_netcfg_addr_present(const ImsEnv *env);
 /* the rtnetlink requests, IPv4 or IPv6 by the addresses, exposed for the
  * tests; 0 if they do not fit or the addresses are not of one family */
 gsize ims_rtnl_link_up(guint8 *buf, gsize size, int ifindex);
@@ -395,6 +398,9 @@ void ims_reg_stop(ImsReg *reg, GCallback done, gpointer user_data);
 /* register over env instead: when registered over a bearer that is still
  * there (old_reachable), de-register over it first, then register anew */
 void ims_reg_switch(ImsReg *reg, const ImsEnv *env, gboolean old_reachable);
+/* the network is back (LTE regained): a registration waiting out its
+ * backoff tries again now, from the shortest backoff */
+void ims_reg_retry_now(ImsReg *reg, const char *why);
 /* the tunnel went away: drop the registration without a de-REGISTER */
 void ims_reg_abandon(ImsReg *reg);
 ImsRegState ims_reg_state(ImsReg *reg);

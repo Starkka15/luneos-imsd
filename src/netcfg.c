@@ -19,6 +19,7 @@
 #include <linux/fib_rules.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
+#include <ifaddrs.h>
 #include <net/if.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -270,6 +271,35 @@ gboolean ims_netcfg_up(ImsEnv *env, GError **error)
 }
 
 /* undone as far as it goes; the interface itself is oFono's */
+gboolean ims_netcfg_addr_present(const ImsEnv *env)
+{
+    struct ifaddrs *list, *a;
+    union {
+        struct in_addr v4;
+        struct in6_addr v6;
+    } want, have;
+    int family;
+    gboolean found = FALSE;
+
+    if (!env->iface || !env->vip)
+        return TRUE;
+    family = strchr(env->vip, ':') ? AF_INET6 : AF_INET;
+    if (inet_pton(family, env->vip, &want) != 1 || getifaddrs(&list) < 0)
+        return TRUE;                /* cannot tell: assume it is there */
+    for (a = list; a && !found; a = a->ifa_next) {
+        if (!a->ifa_addr || a->ifa_addr->sa_family != family ||
+            g_strcmp0(a->ifa_name, env->iface))
+            continue;
+        if (family == AF_INET6)
+            have.v6 = ((struct sockaddr_in6 *)a->ifa_addr)->sin6_addr;
+        else
+            have.v4 = ((struct sockaddr_in *)a->ifa_addr)->sin_addr;
+        found = !memcmp(&have, &want, family == AF_INET6 ? sizeof(want.v6) : sizeof(want.v4));
+    }
+    freeifaddrs(list);
+    return found;
+}
+
 void ims_netcfg_down(const ImsEnv *env)
 {
     guint8 buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO)));
