@@ -214,6 +214,11 @@ typedef struct {
     char *mnc;
     char *imei;
     char *usim;                     /* USimApplication object path */
+    /* the ISIM's identities, where oFono read them (TS 31.103 4.2.2-4.2.4);
+     * NULL: the ones derived from the IMSI (TS 23.003 13.3-13.4B) */
+    char *impi;
+    char *impu;
+    char *domain;
     char *isim;                     /* ISimApplication object path, if the card has one */
 } ImsSim;
 

@@ -110,6 +110,16 @@ ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error)
     sim->imsi = dict_str(sp, "SubscriberIdentity");
     sim->mcc = dict_str(sp, "MobileCountryCode");
     sim->mnc = dict_str(sp, "MobileNetworkCode");
+    sim->impi = dict_str(sp, "ImsPrivateIdentity");
+    sim->domain = dict_str(sp, "ImsHomeDomain");
+    {
+        const char **impus = NULL;
+
+        if (g_variant_lookup(sp, "ImsPublicIdentities", "^a&s", &impus) &&
+            impus && impus[0] && *impus[0])
+            sim->impu = g_strdup(impus[0]);
+        g_free(impus);
+    }
     g_variant_unref(sp);
     if (!sim->imsi || !sim->mcc || !sim->mnc) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "SIM not ready");
@@ -148,8 +158,18 @@ ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error)
                     "no USIM application");
         goto fail;
     }
+    /* oFono reads the ISIM after the SIM is ready: until it has, the
+     * identities to register with are not known (AT&T's are not the
+     * IMSI-derived ones), so try again later rather than guess */
+    if (sim->isim && !sim->impi) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                    "ISIM identities not read yet");
+        goto fail;
+    }
     ims_redact_add(sim->imsi);
     ims_redact_add(sim->imei);
+    ims_redact_add(sim->impi);
+    ims_redact_add(sim->impu);
     if (sim->imei && strlen(sim->imei) >= 14) {
         char dashed[16];
 
@@ -174,6 +194,9 @@ void ims_sim_free(ImsSim *sim)
     g_free(sim->imei);
     g_free(sim->usim);
     g_free(sim->isim);
+    g_free(sim->impi);
+    g_free(sim->impu);
+    g_free(sim->domain);
     g_free(sim);
 }
 

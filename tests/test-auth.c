@@ -654,6 +654,35 @@ static void test_identities(void)
     g_assert_null(ims_instance_urn(&sim));
 }
 
+/* An ISIM's own identities win over the IMSI-derived ones (TS 24.229 5.1.1.1A) */
+static void test_isim_identities(void)
+{
+    ImsSim sim = { 0 };
+    g_autofree char *dom = NULL, *impi = NULL, *impu = NULL;
+
+    sim.imsi = (char *)"310410123456789";
+    sim.mcc = (char *)"310";
+    sim.mnc = (char *)"410";
+    sim.impi = (char *)"310410123456789@private.att.net";
+    sim.impu = (char *)"sip:310410123456789@one.att.net";
+    sim.domain = (char *)"one.att.net";
+    dom = ims_home_domain(&sim);
+    impi = ims_impi(&sim);
+    impu = ims_temp_impu(&sim);
+    g_assert_cmpstr(dom, ==, "one.att.net");
+    g_assert_cmpstr(impi, ==, "310410123456789@private.att.net");
+    g_assert_cmpstr(impu, ==, "sip:310410123456789@one.att.net");
+
+    /* only the domain from the ISIM: the derived names use it */
+    sim.impi = sim.impu = NULL;
+    g_clear_pointer(&impi, g_free);
+    g_clear_pointer(&impu, g_free);
+    impi = ims_impi(&sim);
+    impu = ims_temp_impu(&sim);
+    g_assert_cmpstr(impi, ==, "310410123456789@one.att.net");
+    g_assert_cmpstr(impu, ==, "sip:310410123456789@one.att.net");
+}
+
 /* ------------------------------------------------- rtnetlink requests */
 
 
@@ -1078,5 +1107,6 @@ int main(int argc, char **argv)
     g_test_add_func("/env/feature-on", test_feature_on);
     g_test_add_func("/sip/frame", test_frame);
     g_test_add_func("/ids/derive", test_identities);
+    g_test_add_func("/ids/isim-identities", test_isim_identities);
     return g_test_run();
 }
