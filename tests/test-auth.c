@@ -835,6 +835,47 @@ static void test_rtnl(void)
         g_assert_cmpuint(r->rtm_scope, ==, RT_SCOPE_LINK);
         g_assert_null(gw);
     }
+    /* the main-table host route of the fallback without policy routing:
+     * a /32 (/128) to the peer, in the main table, never a default route */
+    n = ims_rtnl_host_route(buf, sizeof(buf), TRUE, 7, "10.9.8.7", "10.1.2.1", "10.1.2.3");
+    g_assert_cmpuint(n, ==, nh->nlmsg_len);
+    g_assert_cmpuint(nh->nlmsg_type, ==, RTM_NEWROUTE);
+    {
+        const struct rtmsg *r = NLMSG_DATA(nh);
+        g_autofree char *dst = rt_ip4(buf, sizeof(*r), RTA_DST);
+        g_autofree char *gw = rt_ip4(buf, sizeof(*r), RTA_GATEWAY);
+        g_autofree char *src = rt_ip4(buf, sizeof(*r), RTA_PREFSRC);
+
+        g_assert_cmpuint(r->rtm_family, ==, AF_INET);
+        g_assert_cmpuint(r->rtm_dst_len, ==, 32);
+        g_assert_cmpuint(r->rtm_table, ==, RT_TABLE_MAIN);
+        g_assert_cmpstr(dst, ==, "10.9.8.7");
+        g_assert_cmpstr(gw, ==, "10.1.2.1");
+        g_assert_cmpstr(src, ==, "10.1.2.3");
+        g_assert_cmpuint(rt_u32(buf, sizeof(*r), RTA_OIF), ==, 7);
+    }
+    n = ims_rtnl_host_route(buf, sizeof(buf), FALSE, 7, "2001:db8::5", NULL, "2001:db8:1:2::3");
+    g_assert_cmpuint(n, ==, nh->nlmsg_len);
+    g_assert_cmpuint(nh->nlmsg_type, ==, RTM_DELROUTE);
+    g_assert_cmpuint(nh->nlmsg_flags & NLM_F_CREATE, ==, 0);
+    {
+        const struct rtmsg *r = NLMSG_DATA(nh);
+        g_autofree char *dst = rt_ip6(buf, sizeof(*r), RTA_DST);
+        g_autofree char *src = rt_ip6(buf, sizeof(*r), RTA_PREFSRC);
+
+        g_assert_cmpuint(r->rtm_family, ==, AF_INET6);
+        g_assert_cmpuint(r->rtm_dst_len, ==, 128);
+        g_assert_cmpstr(dst, ==, "2001:db8::5");
+        g_assert_cmpstr(src, ==, "2001:db8:1:2::3");
+    }
+    /* not an address; a source or gateway of the other family */
+    g_assert_cmpuint(ims_rtnl_host_route(buf, sizeof(buf), TRUE, 7, "pcscf", NULL, "10.1.2.3"),
+                     ==, 0);
+    g_assert_cmpuint(ims_rtnl_host_route(buf, sizeof(buf), TRUE, 7, "2001:db8::5", NULL,
+                                         "10.1.2.3"), ==, 0);
+    g_assert_cmpuint(ims_rtnl_host_route(buf, sizeof(buf), TRUE, 7, "10.9.8.7", "fe80::1",
+                                         "10.1.2.3"), ==, 0);
+
     /* too small a buffer */
     g_assert_cmpuint(ims_rtnl_default_route(buf, 40, TRUE, 7, "10.1.2.1", "10.1.2.3",
                                             1771), ==, 0);
@@ -1076,6 +1117,27 @@ static void test_feature_on(void)
     g_assert_false(ims_feature_on(FALSE, TRUE, TRUE));
 }
 
+/* the firewall hole: exactly our address, the server port, IPsec
+ * transport mode; iptables by the address's family */
+static void test_fw_argv(void)
+{
+    g_auto(GStrv) v6 = ims_fw_argv("2001:db8::2", 45001, "udp", TRUE);
+    g_auto(GStrv) v4 = ims_fw_argv("10.0.0.2", 45001, "tcp", FALSE);
+    g_autofree char *j6 = NULL, *j4 = NULL;
+
+    g_assert_nonnull(v6);
+    j6 = g_strjoinv(" ", v6);
+    g_assert_cmpstr(j6, ==, "/usr/sbin/ip6tables -w -I INPUT -d 2001:db8::2 -p udp "
+                    "--dport 45001 -m policy --dir in --pol ipsec --mode transport -j ACCEPT");
+    g_assert_nonnull(v4);
+    j4 = g_strjoinv(" ", v4);
+    g_assert_cmpstr(j4, ==, "/usr/sbin/iptables -w -D INPUT -d 10.0.0.2 -p tcp "
+                    "--dport 45001 -m policy --dir in --pol ipsec --mode transport -j ACCEPT");
+    g_assert_null(ims_fw_argv("pcscf.example", 45001, "udp", TRUE));
+    g_assert_null(ims_fw_argv("10.0.0.2", 0, "udp", TRUE));
+    g_assert_null(ims_fw_argv("10.0.0.2", 45001, "sctp", TRUE));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1108,5 +1170,6 @@ int main(int argc, char **argv)
     g_test_add_func("/sip/frame", test_frame);
     g_test_add_func("/ids/derive", test_identities);
     g_test_add_func("/ids/isim-identities", test_isim_identities);
+    g_test_add_func("/fw/argv", test_fw_argv);
     return g_test_run();
 }

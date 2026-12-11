@@ -644,9 +644,11 @@ static void lte_ready_changed(ImsPdn *pdn, gpointer data)
     Imsd *d = data;
 
     /* back on LTE after a loss of coverage: a registration that failed
-     * meanwhile need not wait out its backoff (up to an hour) */
+     * meanwhile need not wait out its backoff (up to an hour); but not one
+     * the network refused, and not more than once a minute (a flapping
+     * context, the address-gone renewal) */
     if (ims_pdn_lte_ready(pdn) && ims_pdn_active(pdn))
-        ims_reg_retry_now(d->reg, "on LTE again");
+        ims_reg_retry_on_coverage(d->reg);
     choose_bearer(d);
 }
 

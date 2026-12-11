@@ -7,7 +7,9 @@
  * already), and a routing table of its own for traffic from that address
  * (a rule from the address, a default route in the table out of the
  * interface), so IMS goes over the PDN whatever the main default route
- * is. IPv4 or IPv6, by the PDN's address.
+ * is. A kernel without policy routing gets host routes in the main table
+ * instead, to the P-CSCFs and to each call's media peer, and keeps its own
+ * default route. IPv4 or IPv6, by the PDN's address.
  *
  * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
  * SPDX-License-Identifier: Apache-2.0
@@ -192,9 +194,10 @@ static gboolean talk_invalid(const char *addr, GError **error)
 
 /* a host route to one address on this PDN, in the main table, sourced from
  * our IMS address: the fallback when the kernel lacks source-based policy
- * routing (CONFIG_IPV6_MULTIPLE_TABLES off), so SIP still reaches it. */
-static gsize ims_rtnl_host_route(guint8 *buf, gsize size, gboolean add, int ifindex,
-                                 const char *dst, const char *gateway, const char *src)
+ * routing (CONFIG_IPV6_MULTIPLE_TABLES off), so SIP and RTP still reach the
+ * P-CSCFs and the media peers. */
+gsize ims_rtnl_host_route(guint8 *buf, gsize size, gboolean add, int ifindex,
+                          const char *dst, const char *gateway, const char *src)
 {
     int fam = ims_addr_family(dst);
     struct rtmsg h = { .rtm_family = (guint8)fam, .rtm_dst_len = (guint8)host_len(fam),
@@ -207,9 +210,84 @@ static gsize ims_rtnl_host_route(guint8 *buf, gsize size, gboolean add, int ifin
         !attr_ip(&m, RTA_DST, fam, dst) ||
         !attr_u32(&m, RTA_OIF, (guint32)ifindex) ||
         !attr_ip(&m, RTA_PREFSRC, fam, src) ||
-        (gateway && !attr_ip(&m, RTA_GATEWAY, fam, gateway)))
+        (gateway && !attr_ip(&m, RTA_GATEWAY, fam, gateway)) ||
+        ims_addr_family(src) != fam || (gateway && ims_addr_family(gateway) != fam))
         return 0;
     return m.nh->nlmsg_len;
+}
+
+/* Without policy routing, the main-table host routes imsd has added, each
+ * with the number of users (a P-CSCF, the calls whose media goes there), so
+ * that each goes once nothing needs it and all go with the PDN. There is
+ * one IMS PDN at a time. */
+static struct {
+    gboolean active;
+    int ifindex;
+    char *gateway;
+    char *src;
+    GHashTable *routes;                 /* address -> users, as a pointer */
+} fallback;
+
+static void fallback_del(const char *dst)
+{
+    guint8 buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO)));
+    gsize n = ims_rtnl_host_route(buf, sizeof(buf), FALSE, fallback.ifindex, dst,
+                                  fallback.gateway, fallback.src);
+
+    if (n)
+        talk(buf, n, ESRCH, NULL);
+}
+
+static void fallback_clear(void)
+{
+    if (fallback.routes) {
+        GHashTableIter it;
+        gpointer dst;
+
+        g_hash_table_iter_init(&it, fallback.routes);
+        while (fallback.ifindex && g_hash_table_iter_next(&it, &dst, NULL))
+            fallback_del(dst);
+        g_clear_pointer(&fallback.routes, g_hash_table_unref);
+    }
+    g_clear_pointer(&fallback.gateway, g_free);
+    g_clear_pointer(&fallback.src, g_free);
+    fallback.active = FALSE;
+}
+
+gboolean ims_netcfg_route_peer(const char *addr, GError **error)
+{
+    guint8 buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO)));
+    guint users;
+    gsize n;
+
+    if (!fallback.active || !addr)
+        return TRUE;                    /* the source rule covers it */
+    users = GPOINTER_TO_UINT(g_hash_table_lookup(fallback.routes, addr));
+    if (!users) {
+        n = ims_rtnl_host_route(buf, sizeof(buf), TRUE, fallback.ifindex, addr,
+                                fallback.gateway, fallback.src);
+        if (!n)
+            return talk_invalid(addr, error);
+        if (!talk(buf, n, EEXIST, error))
+            return FALSE;
+    }
+    g_hash_table_insert(fallback.routes, g_strdup(addr), GUINT_TO_POINTER(users + 1));
+    return TRUE;
+}
+
+void ims_netcfg_unroute_peer(const char *addr)
+{
+    guint users;
+
+    if (!fallback.active || !addr)
+        return;
+    users = GPOINTER_TO_UINT(g_hash_table_lookup(fallback.routes, addr));
+    if (users > 1) {
+        g_hash_table_insert(fallback.routes, g_strdup(addr), GUINT_TO_POINTER(users - 1));
+    } else if (users == 1) {
+        fallback_del(addr);
+        g_hash_table_remove(fallback.routes, addr);
+    }
 }
 
 gboolean ims_netcfg_up(ImsEnv *env, GError **error)
@@ -243,34 +321,53 @@ gboolean ims_netcfg_up(ImsEnv *env, GError **error)
             env->addr_added = TRUE;
         }
     }
-    n = ims_rtnl_default_route(buf, sizeof(buf), TRUE, idx, env->gateway, env->vip,
-                               IMS_RT_TABLE);
-    if (!n || !talk(buf, n, 0, error))
-        return FALSE;
+    fallback_clear();                   /* a PDN before this one */
+    /* The rule first: it tells whether the kernel does source-based policy
+     * routing. One without (CONFIG_IPV6_MULTIPLE_TABLES off) files every
+     * table id in the main table, so the default route meant for imsd's
+     * table would land there and take over from the main default route. */
     n = ims_rtnl_rule(buf, sizeof(buf), TRUE, env->vip, IMS_RT_TABLE, IMS_RULE_PRIORITY);
-    if (n) {
+    if (!n)
+        return talk_invalid(env->vip, error);
+    {
         GError *re = NULL;
 
-        if (talk(buf, n, EEXIST, &re))
-            return TRUE;        /* source-based policy routing is in place */
+        if (talk(buf, n, EEXIST, &re)) {
+            n = ims_rtnl_default_route(buf, sizeof(buf), TRUE, idx, env->gateway, env->vip,
+                                       IMS_RT_TABLE);
+            if (n && talk(buf, n, 0, error))
+                return TRUE;
+            if (!n)
+                talk_invalid(env->gateway, error);
+            n = ims_rtnl_rule(buf, sizeof(buf), FALSE, env->vip, IMS_RT_TABLE,
+                              IMS_RULE_PRIORITY);
+            talk(buf, n, ENOENT, NULL);
+            return FALSE;
+        }
         if (!g_error_matches(re, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED)) {
             g_propagate_error(error, re);
             return FALSE;
         }
-        /* no CONFIG_IPV6_MULTIPLE_TABLES: route each P-CSCF in the main
-         * table instead, sourced from our IMS address */
-        g_clear_error(&re);
+        g_error_free(re);
     }
+    /* no policy routing: a host route in the main table to each P-CSCF, and
+     * later to each call's media peer (ims_netcfg_route_peer), sourced from
+     * our IMS address; the main default route stays as it is */
+    g_message("netcfg: no source-based policy routing, host routes on %s", env->iface);
+    fallback.active = TRUE;
+    fallback.ifindex = idx;
+    fallback.gateway = g_strdup(env->gateway);
+    fallback.src = g_strdup(env->vip);
+    fallback.routes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     for (int i = 0; i < env->n_pcscf; i++) {
-        n = ims_rtnl_host_route(buf, sizeof(buf), TRUE, idx, env->pcscf[i],
-                                env->gateway, env->vip);
-        if (n && !talk(buf, n, EEXIST, error))
+        if (!ims_netcfg_route_peer(env->pcscf[i], error)) {
+            fallback_clear();
             return FALSE;
+        }
     }
     return TRUE;
 }
 
-/* undone as far as it goes; the interface itself is oFono's */
 gboolean ims_netcfg_addr_present(const ImsEnv *env)
 {
     struct ifaddrs *list, *a;
@@ -300,21 +397,30 @@ gboolean ims_netcfg_addr_present(const ImsEnv *env)
     return found;
 }
 
+/* undone as far as it goes; the interface itself is oFono's */
 void ims_netcfg_down(const ImsEnv *env)
 {
     guint8 buf[NL_BUF] __attribute__((aligned(NLMSG_ALIGNTO)));
     int idx = env->iface ? (int)if_nametoindex(env->iface) : 0;
+    gboolean had_fallback = fallback.active;
     gsize n;
 
-    n = ims_rtnl_rule(buf, sizeof(buf), FALSE, env->vip, IMS_RT_TABLE, IMS_RULE_PRIORITY);
-    if (n)
-        talk(buf, n, ENOENT, NULL);
+    if (!idx)
+        fallback.ifindex = 0;           /* the interface took them with it */
+    fallback_clear();
+    if (!had_fallback) {
+        n = ims_rtnl_rule(buf, sizeof(buf), FALSE, env->vip, IMS_RT_TABLE, IMS_RULE_PRIORITY);
+        if (n)
+            talk(buf, n, ENOENT, NULL);
+    }
     if (!idx)
         return;                         /* gone with its addresses and routes */
-    n = ims_rtnl_default_route(buf, sizeof(buf), FALSE, idx, env->gateway, env->vip,
-                               IMS_RT_TABLE);
-    if (n)
-        talk(buf, n, ESRCH, NULL);
+    if (!had_fallback) {
+        n = ims_rtnl_default_route(buf, sizeof(buf), FALSE, idx, env->gateway, env->vip,
+                                   IMS_RT_TABLE);
+        if (n)
+            talk(buf, n, ESRCH, NULL);
+    }
     if (!env->addr_added)
         return;
     n = ims_rtnl_addr(buf, sizeof(buf), FALSE, idx, env->vip, env->prefix);

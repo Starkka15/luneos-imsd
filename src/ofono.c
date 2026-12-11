@@ -158,14 +158,12 @@ ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error)
                     "no USIM application");
         goto fail;
     }
-    /* oFono reads the ISIM after the SIM is ready: until it has, the
-     * identities to register with are not known (AT&T's are not the
-     * IMSI-derived ones), so try again later rather than guess */
-    if (sim->isim && !sim->impi) {
-        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
-                    "ISIM identities not read yet");
-        goto fail;
-    }
+    /* oFono reads the ISIM's EF_IMPI, EF_DOMAIN and EF_IMPU one after the
+     * other once the SIM is ready, and leaves one unset if its read fails.
+     * Until all three are in, the identities to register with are not
+     * known (AT&T's are not the IMSI-derived ones): the caller waits a
+     * while, then registers as without an ISIM. */
+    sim->isim_pending = sim->isim && (!sim->impi || !sim->impu || !sim->domain);
     ims_redact_add(sim->imsi);
     ims_redact_add(sim->imei);
     ims_redact_add(sim->impi);
@@ -181,6 +179,15 @@ ImsSim *ims_sim_read(GDBusConnection *bus, const char *modem, GError **error)
 fail:
     ims_sim_free(sim);
     return NULL;
+}
+
+void ims_sim_drop_isim(ImsSim *sim)
+{
+    g_clear_pointer(&sim->impi, g_free);
+    g_clear_pointer(&sim->impu, g_free);
+    g_clear_pointer(&sim->domain, g_free);
+    g_clear_pointer(&sim->isim, g_free);
+    sim->isim_pending = FALSE;
 }
 
 void ims_sim_free(ImsSim *sim)
@@ -203,7 +210,28 @@ void ims_sim_free(ImsSim *sim)
 typedef struct {
     ImsAkaFunc done;
     gpointer user_data;
+    /* on the ISIM: kept to run it again on the USIM if the ISIM fails */
+    GDBusConnection *bus;
+    char *usim;
+    guint8 rand[16], autn[16];
+    gboolean on_isim;
 } AkaCall;
+
+static void aka_done(GObject *src, GAsyncResult *res, gpointer data);
+
+static void aka_call(AkaCall *call, const char *path, gboolean isim)
+{
+    GVariant *args = g_variant_new("(@ay@ay)",
+        g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, call->rand, 16, 1),
+        g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, call->autn, 16, 1));
+
+    call->on_isim = isim;
+    g_dbus_connection_call(call->bus, OFONO, path,
+                           isim ? "org.ofono.ISimApplication" : "org.ofono.USimApplication",
+                           isim ? "ImsAuthenticate" : "UmtsAuthenticate", args,
+                           G_VARIANT_TYPE("(a{say})"), G_DBUS_CALL_FLAGS_NONE, 30000, NULL,
+                           aka_done, call);
+}
 
 static gboolean copy_bytes(GVariant *v, guint8 *out, gsize want_min,
                            gsize max, gsize *len)
@@ -233,6 +261,15 @@ static void aka_done(GObject *src, GAsyncResult *res, gpointer data)
 
         /* luneos-vowifi's EAP-AKA at the same time: not the SIM failing */
         aka.busy = !g_strcmp0(name, "org.ofono.Error.InProgress");
+        /* no ISimApplication on the object, or the ISIM refuses: the USIM,
+         * as before the ISIM was used (an AKA sync failure is an answer,
+         * and comes back as AUTS, not as an error) */
+        if (!aka.busy && call->on_isim && call->usim) {
+            g_message("IMS AKA on the ISIM failed (%s); trying the USIM", error->message);
+            g_error_free(error);
+            aka_call(call, call->usim, FALSE);
+            return;
+        }
         aka.error = g_strdup(error->message);
         g_error_free(error);
     } else {
@@ -259,11 +296,16 @@ static void aka_done(GObject *src, GAsyncResult *res, gpointer data)
         else if (have & 8)
             aka.result = IMS_AKA_SYNC_FAILURE;
         else
-            aka.error = g_strdup("UmtsAuthenticate returned no RES/CK/IK or AUTS");
+            aka.error = g_strdup_printf("%s returned no RES/CK/IK or AUTS",
+                                        call->on_isim ? "ImsAuthenticate" : "UmtsAuthenticate");
     }
     call->done(&aka, call->user_data);
     g_free(aka.error);
     memset(&aka, 0, sizeof(aka));
+    memset(call->rand, 0, sizeof(call->rand));
+    memset(call->autn, 0, sizeof(call->autn));
+    g_object_unref(call->bus);
+    g_free(call->usim);
     g_free(call);
 }
 
@@ -272,17 +314,14 @@ void ims_sim_aka(GDBusConnection *bus, const ImsSim *sim,
                  ImsAkaFunc done, gpointer user_data)
 {
     AkaCall *call = g_new0(AkaCall, 1);
-    GVariant *args = g_variant_new("(@ay@ay)",
-        g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, rand, 16, 1),
-        g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE, autn, 16, 1));
 
     call->done = done;
     call->user_data = user_data;
-    g_dbus_connection_call(bus, OFONO, sim->isim ? sim->isim : sim->usim,
-                           sim->isim ? "org.ofono.ISimApplication"
-                                     : "org.ofono.USimApplication",
-                           sim->isim ? "ImsAuthenticate" : "UmtsAuthenticate", args, G_VARIANT_TYPE("(a{say})"),
-                           G_DBUS_CALL_FLAGS_NONE, 30000, NULL, aka_done, call);
+    call->bus = g_object_ref(bus);
+    call->usim = g_strdup(sim->usim);
+    memcpy(call->rand, rand, 16);
+    memcpy(call->autn, autn, 16);
+    aka_call(call, sim->isim ? sim->isim : sim->usim, sim->isim != NULL);
 }
 
 /* ------------------------------------------------------------ watching */
@@ -327,9 +366,16 @@ gboolean ims_modem_change_usable(const char *iface, const char *name, GVariant *
         if (!g_strcmp0(name, "Present"))
             return g_variant_is_of_type(value, G_VARIANT_TYPE_BOOLEAN) &&
                    g_variant_get_boolean(value);
-        if (!g_strcmp0(name, "SubscriberIdentity"))
+        /* the ISIM's identities, read one after the other after the SIM
+         * (oFono patch 0203 signals each): a registration waiting for them
+         * goes on at once */
+        if (!g_strcmp0(name, "SubscriberIdentity") || !g_strcmp0(name, "ImsPrivateIdentity") ||
+            !g_strcmp0(name, "ImsHomeDomain"))
             return g_variant_is_of_type(value, G_VARIANT_TYPE_STRING) &&
                    *g_variant_get_string(value, NULL);
+        if (!g_strcmp0(name, "ImsPublicIdentities"))
+            return g_variant_is_of_type(value, G_VARIANT_TYPE_STRING_ARRAY) &&
+                   g_variant_n_children(value) > 0;
     }
     return FALSE;
 }

@@ -17,10 +17,17 @@
 #include <gst/gst.h>
 #include <string.h>
 
-#define TONE_DEVICE "voipcall"
+/* the call's playback device; tests play into a fakesink */
+#ifndef TONE_SINK
+#define TONE_SINK "pulsesink device=voipcall"
+#endif
 /* North American ringback: 440 + 480 Hz, 2 s on, 4 s off */
+#ifndef RINGBACK_ON_MS
 #define RINGBACK_ON_MS 2000
+#endif
+#ifndef RINGBACK_OFF_MS
 #define RINGBACK_OFF_MS 4000
+#endif
 
 static GstElement *ringback, *keypad;
 static guint ringback_timer;
@@ -77,7 +84,7 @@ void ims_tones_ringback(gboolean on)
     }
     ringback = tone_pipeline(
         "audiomixer name=mix ! volume name=gate ! audioconvert ! audioresample ! "
-        "pulsesink device=" TONE_DEVICE " "
+        TONE_SINK " "
         "audiotestsrc is-live=true wave=sine freq=440 volume=0.12 ! "
         "audio/x-raw,rate=16000,channels=1 ! mix. "
         "audiotestsrc is-live=true wave=sine freq=480 volume=0.12 ! "
@@ -106,7 +113,7 @@ void ims_tones_dtmf(char key, gboolean start)
             return;
         keypad = tone_pipeline("dtmfsrc name=dtmf ! audio/x-raw,rate=16000,channels=1 ! "
                                "audioconvert ! audioresample ! "
-                               "pulsesink device=" TONE_DEVICE);
+                               TONE_SINK);
         if (!keypad)
             return;
         gst_element_set_state(keypad, GST_STATE_PLAYING);

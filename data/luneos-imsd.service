@@ -16,13 +16,9 @@ EnvironmentFile=-/run/luneos-device/imsd.env
 ExecStart=/usr/sbin/luneos-imsd $IMSD_ARGS
 # Requests from the P-CSCF (an incoming INVITE, a NOTIFY) come in on the
 # protected server port over the sec-agree SAs, which the host firewall's
-# conntrack rules do not let in. Accept what arrived through IPsec, and only
-# that, while imsd runs. '-': a kernel without xt_policy keeps the firewall
-# as it was (calls can then be placed but not received).
-ExecStartPost=-/usr/sbin/ip6tables -w -I INPUT -m policy --dir in --pol ipsec -j ACCEPT
-ExecStartPost=-/usr/sbin/iptables -w -I INPUT -m policy --dir in --pol ipsec -j ACCEPT
-ExecStopPost=-/usr/sbin/ip6tables -w -D INPUT -m policy --dir in --pol ipsec -j ACCEPT
-ExecStopPost=-/usr/sbin/iptables -w -D INPUT -m policy --dir in --pol ipsec -j ACCEPT
+# conntrack rules do not let in. imsd itself opens a hole for each
+# registration, only to its IMS address and protected server port and only
+# for IPsec transport mode, and closes it with the SAs (src/fw.c).
 # The system PulseAudio's socket. The session's XDG_RUNTIME_DIR belongs to
 # the compositor's user: libpulse warned about it at every call's media
 # start before falling back to the system server.
